@@ -6,13 +6,18 @@
  * so it cannot import types from a module.
  */
 
-/** One DSH Web page (browser tab) connected to the bridge. */
+/** Which DSH surface a page or host runs on: the Desktop window, a browser tab, a CLI host. */
+type DshEdition = 'desktop' | 'web' | 'cli' | 'unknown';
+
+/** One DSH page (browser tab, or the DSH Desktop window) connected to the bridge. */
 interface DshTarget {
     tabId: string;
     label?: string;
     writable?: boolean;
     sessionId?: string | null;
-    /** Which client build the page runs, e.g. "ts-0.2.0". */
+    /** Which surface the page reported; DSH Desktop pages run on `dsh-app://app`. */
+    edition?: DshEdition;
+    /** Which client build the page runs, e.g. "ts-0.3.0". */
     client?: string | null;
     /** How far the page half got: loaded/applied/slot-registered/seated/... */
     stage?: string | null;

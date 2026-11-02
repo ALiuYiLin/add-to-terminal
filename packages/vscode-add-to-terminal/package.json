@@ -1,8 +1,8 @@
 {
   "name": "add-to-terminal",
   "displayName": "Add to Terminal",
-  "description": "One-click send file references, line ranges, and diagnostics to the terminal — optimized for Claude Code CLI workflows",
-  "version": "0.5.0",
+  "description": "One-click send file references, line ranges, and diagnostics to the terminal, a DSH Web page, or the DSH Desktop composer",
+  "version": "0.6.0",
   "publisher": "EeLynn",
   "license": "MIT",
   "repository": {
@@ -12,10 +12,12 @@
   "bugs": {
     "url": "https://github.com/ALiuYiLin/add-to-terminal/issues"
   },
-  "homepage": "https://github.com/ALiuYiLin/add-to-terminal#readme",
+  "homepage": "https://github.com/ALiuYiLin/add-to-terminal",
   "icon": "icon.png",
   "keywords": [
     "claude-code",
+    "deepseek-harness",
+    "dsh",
     "terminal",
     "productivity",
     "file-reference",
@@ -33,7 +35,8 @@
     "onView:addToTerminal.targets",
     "onCommand:addToTerminal.addReference",
     "onCommand:addToTerminal.addFileReference",
-    "onCommand:addToTerminal.sendDiagnostic"
+    "onCommand:addToTerminal.sendDiagnostic",
+    "onCommand:addToTerminal.openDsh"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -78,6 +81,11 @@
         "command": "addToTerminal.disconnectTarget",
         "title": "Add to Terminal: 断开 DSH · 只发到终端",
         "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "addToTerminal.openDsh",
+        "title": "Add to Terminal: 打开/聚焦 DSH 桌面版",
+        "icon": "$(device-desktop)"
       }
     ],
     "menus": {
@@ -97,6 +105,11 @@
       "view/title": [
         {
           "command": "addToTerminal.refreshTargets",
+          "when": "view == addToTerminal.targets",
+          "group": "navigation"
+        },
+        {
+          "command": "addToTerminal.openDsh",
           "when": "view == addToTerminal.targets",
           "group": "navigation"
         },
@@ -152,7 +165,7 @@
             "both"
           ],
           "default": "dsh",
-          "markdownDescription": "Where references go. `dsh`: the input box of a DSH Web page (falls back per `addToTerminal.fallbackToTerminal`). `terminal`: the active terminal, as before. `both`: send to both."
+          "markdownDescription": "Where references go. `dsh`: the input box of a DSH page — a DSH Web tab or the DSH Desktop window (falls back per `addToTerminal.fallbackToTerminal`). `terminal`: the active terminal, as before. `both`: send to both."
         },
         "addToTerminal.fallbackToTerminal": {
           "type": "boolean",
@@ -162,17 +175,17 @@
         "addToTerminal.dshUrl": {
           "type": "string",
           "default": "",
-          "description": "DSH Web base URL, e.g. http://127.0.0.1:3080. Leave empty to read it from the bridge discovery file in the OS temp directory."
+          "description": "Pin one DSH host by base URL, e.g. http://127.0.0.1:3080 (DSH Web or DSH Desktop). Leave empty to discover every running DSH host from the bridge discovery files in the OS temp directory."
         },
         "addToTerminal.dshToken": {
           "type": "string",
           "default": "",
-          "description": "Bridge token. Leave empty to read it from the bridge discovery file in the OS temp directory."
+          "description": "Bridge token for the pinned host. Leave empty to read it from the bridge discovery file in the OS temp directory."
         },
         "addToTerminal.dshFocus": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "投递成功后让浏览器打开/切到该 DSH 地址。**默认关闭**：浏览器按完整 URL 复用标签页，带锚点的地址会被当成新地址而多开一个标签页；判断哪个标签页收到内容请看面板的「当前目标」标记、状态栏，以及页面标签标题上闪出的 `●`。"
+          "markdownDescription": "投递成功后把 DSH 带到前台：DSH Desktop 用 `dsh://open` 聚焦（应用没运行时会把它启动起来），DSH Web 打开裸地址。**默认关闭**：浏览器按完整 URL 复用标签页，带锚点的地址会被当成新地址而多开一个标签页；判断哪个页面收到内容请看面板的「当前目标」标记、状态栏，以及页面标签标题上闪出的 `●`。"
         },
         "addToTerminal.dshPathStyle": {
           "type": "string",
@@ -200,6 +213,7 @@
     "build": "npm run compile",
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
+    "check": "node test/sink.cjs",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile",
     "lint": "eslint src --ext ts",

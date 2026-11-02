@@ -10,7 +10,7 @@
   },
   "scripts": {
     "build": "pnpm -r build",
-    "check": "pnpm --filter dsh-add-to-terminal check",
+    "check": "pnpm --filter dsh-add-to-terminal check && pnpm --filter add-to-terminal check",
     "compile": "pnpm --filter add-to-terminal compile",
     "vsix": "pnpm --filter add-to-terminal package",
     "publish:dsh": "pnpm --filter dsh-add-to-terminal publish --access public",

@@ -1,7 +1,7 @@
 {
   "name": "dsh-add-to-terminal",
-  "version": "0.2.1",
-  "description": "DSH bridge plugin: delivers code references from the Add to Terminal VS Code extension into the DSH Web composer draft.",
+  "version": "0.3.0",
+  "description": "DSH bridge plugin: delivers code references from the Add to Terminal VS Code extension into the DSH Web or DSH Desktop composer draft.",
   "license": "MIT",
   "author": "EeLynn",
   "repository": {

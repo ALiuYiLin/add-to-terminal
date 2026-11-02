@@ -1,11 +1,11 @@
 # Add to Terminal
 
-Monorepo for the **Add to Terminal** toolchain: select code in VS Code, press one key, and the reference lands in the input box you are actually typing in — a terminal, or a **DSH Web composer draft**.
+Monorepo for the **Add to Terminal** toolchain: select code in VS Code, press one key, and the reference lands in the input box you are actually typing in — a terminal, or a **DSH composer draft** (DSH Web tab or the DSH Desktop window).
 
 ```
 packages/
   vscode-add-to-terminal/   VS Code extension: picks the reference, renders it, delivers it
-  dsh-add-to-terminal/      DSH plugin (publishable to npm): bridge host + Web page writer
+  dsh-add-to-terminal/      DSH plugin (publishable to npm): bridge host + page writer (Web & Desktop)
 ```
 
 ## How the two halves work together
@@ -19,7 +19,8 @@ VS Code  ──Ctrl+Alt+T──▶  extension sink
                                                      └─ DSH page half: writes the composer draft
 ```
 
-- The extension reads `<os.tmpdir()>/dsh-add-to-terminal/bridge.json` (URL + per-process token), so nothing is configured by hand and a random port works.
+- The extension reads the per-instance discovery files under `<os.tmpdir()>/dsh-add-to-terminal/` (URL + per-process token), so nothing is configured by hand and a random port works. Several DSH hosts may publish at once (DSH Desktop + `dsh web`); the panel labels them 桌面/网页 and routes each target to its own host.
+- DSH Desktop serves its window from the internal `dsh-app://app` origin and forwards page requests to its host, so the page half works there unchanged.
 - The page half only opens its stream after `/ping` proves the bridge answers; if DSH is simply not running, the extension stays quiet and references go to the terminal.
 
 Each package has its own README with protocol details, safety rules and known limits:
@@ -32,7 +33,7 @@ Each package has its own README with protocol details, safety rules and known li
 ```bash
 pnpm install
 pnpm build          # build every package
-pnpm check          # offline suites for the DSH plugin (host 23 + client 28)
+pnpm check          # offline suites: DSH plugin (host 32 + client 31) and extension sink (12)
 pnpm compile        # compile the VS Code extension
 pnpm vsix           # package the extension as a .vsix
 ```
@@ -41,14 +42,18 @@ pnpm vsix           # package the extension as a .vsix
 
 ## Installing (users)
 
-1. **VS Code extension** — from the Marketplace: search **Add to Terminal** (0.5.0+), or install a `.vsix`.
-2. **DSH plugin** — in DSH Web: *Settings → Plugins* → enable `dsh-add-to-terminal`, or
-   ```bash
-   dsh plugin --profile web add dsh-add-to-terminal
-   ```
-   Offline / unstable registry? Install the tarball instead: `dsh plugin --profile web add ./dsh-add-to-terminal-0.2.1.tgz`
+1. **VS Code extension** — from the Marketplace: search **Add to Terminal** (0.6.0+), or install a `.vsix`.
+2. **DSH plugin** — install it into the profile you actually use:
 
-Then open a DSH Web page; the extension's Explorer sidebar shows a **DSH 页面** section listing open pages. Click one to connect, and press `Ctrl+Alt+T` in the editor from then on.
+   | You run | profile | How |
+   |---|---|---|
+   | DSH Desktop | `desktop` | *Settings → Plugins* → enable `dsh-add-to-terminal`, or `dsh plugin --profile desktop add dsh-add-to-terminal` |
+   | DSH Web in a browser | `web` | *Settings → Plugins*, or `dsh plugin --profile web add dsh-add-to-terminal` |
+
+   Use both? Install it in both profiles — the extension discovers every running host and labels them 桌面/网页.
+   Offline / unstable registry? Install the tarball instead: `dsh plugin --profile desktop add ./dsh-add-to-terminal-0.3.0.tgz`
+
+Then open a DSH page (or the DSH Desktop window); the extension's Explorer sidebar shows a **DSH 页面** section listing open pages. Click one to connect, and press `Ctrl+Alt+T` in the editor from then on.
 
 ## Publishing
 

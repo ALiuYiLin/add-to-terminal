@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 — DSH Desktop
+
+Same bridge, both DSH surfaces: references selected in VS Code land in the
+composer draft of a **DSH Web** tab or the **DSH Desktop** window, unsubmitted.
+DSH Desktop serves its window from the internal `dsh-app://app` origin and
+forwards page requests to the Host, so the page half needed no transport change;
+the work was discovery, identity and edition reporting.
+
+- **Multi-instance discovery**: every running DSH host now publishes
+  `<tmp>/dsh-add-to-terminal/instances/<instanceId>.json` (URL, token, edition,
+  profile, pid, versions), atomically written and removed on dispose. The legacy
+  `bridge.json` is still maintained for older extension versions and is never
+  stolen from another live instance. DSH Desktop and `dsh web` can therefore run
+  side by side.
+- **Identity on `/ping`**: `instanceId`, `edition` (`desktop` | `web`), `profile`,
+  `pluginVersion`, so the extension can label a bridge without trusting the file.
+- **Edition reporting**: the page half reports `edition` on `/present`
+  (`location.protocol === 'dsh-app:'` ⇒ desktop), and every target in
+  `/targets` carries it. `/targets` also returns the bridge identity.
+- **Routing guard**: `/push` accepts an optional `instanceId`; a mismatch answers
+  `wrong-instance` instead of writing into the wrong DSH.
+- **Edition detection** (host): the `dsh-desktop-host` fork entry, or an IPC
+  host process, marks Desktop; `DSH_ADD_TO_TERMINAL_EDITION` / plugin `edition`
+  config can override. Detection deliberately does not key off
+  `ELECTRON_RUN_AS_NODE` alone, which everything the shell spawns inherits.
+- **Suites**: host 32 checks (identity, instance + legacy files, stale-instance
+  preference, `wrong-instance`, two-instance coexistence and disposal), client
+  31 checks (web + desktop edition reporting, plus the earlier behaviours).
+
 ## 0.2.1 — first public release
 
 DSH-side half of the [Add to Terminal](https://github.com/ALiuYiLin/add-to-terminal) bridge:

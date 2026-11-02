@@ -1,8 +1,14 @@
 /**
  * dsh-add-to-terminal — Client (page) half (TypeScript source).
  *
- * One SSE connection per browser tab. The tab reports which session it shows
- * and whether its composer is currently writable; when the Host half pushes a
+ * One SSE connection per DSH page. In DSH Web that is a browser tab; in DSH
+ * Desktop it is the single application window, whose page runs on the internal
+ * `dsh-app://app` origin and reaches the Host through the Electron shell's
+ * request forwarding — so the same document-relative routes work in both
+ * editions and the page still needs to know neither the port nor the token.
+ *
+ * The tab reports which session it shows, whether its composer is currently
+ * writable, and which surface it runs on; when the Host half pushes a
  * reference, this module writes it into the composer draft through the public
  * `inputActions` face of the `conversation.input.left` slot — exactly like
  * typing, never submitting.
@@ -43,7 +49,13 @@
         const ROUTE = '/dsh-add-to-terminal';
         const PING_URL = `${ROUTE}/ping`;
         const TAB_KEY = 'dsh-add-to-terminal.tabId';
-        const CLIENT_VERSION = 'ts-0.2.1';
+        const CLIENT_VERSION = 'ts-0.3.0';
+        /**
+         * DSH Desktop serves its window from the privileged `dsh-app://app`
+         * origin; DSH Web pages are `http:`/`https:`. The edition only affects
+         * reporting (labels, focus), never how the draft is written.
+         */
+        const EDITION: DshEdition = typeof location !== 'undefined' && location.protocol === 'dsh-app:' ? 'desktop' : 'web';
         const MAX_PENDING = 5;
         const PROBE_MIN_MS = 3000;
         const PROBE_MAX_MS = 60000;
@@ -153,6 +165,7 @@
                 label: state.label,
                 writable: state.bound !== null,
                 sessionId: state.bound === null ? null : state.bound.sessionId,
+                edition: EDITION,
                 client: CLIENT_VERSION,
                 stage: state.stage,
                 note: state.note,

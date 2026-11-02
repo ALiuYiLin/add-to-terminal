@@ -2,33 +2,39 @@
  * dsh-add-to-terminal — Host half (TypeScript source).
  *
  * A loopback-only rendezvous between the "Add to Terminal" VS Code extension
- * and every open DSH Web page:
+ * and every open DSH page — a browser tab (DSH Web) or the window of DSH
+ * Desktop, whose page runs on the internal `dsh-app://app` origin and reaches
+ * this server through the Electron shell's request forwarding:
  *
- *   VS Code extension --POST /push--> this plugin --SSE--> DSH Web page
+ *   VS Code extension --POST /push--> this plugin --SSE--> DSH page
  *                                                        (writes the
  *                                                         composer draft)
  *
- * The extension reads `os.tmpdir()/dsh-add-to-terminal/bridge.json` for the
- * Web server URL and this process's bearer token, so nothing has to be
- * configured by hand and a random Web port still works.
+ * Discovery: each running DSH host publishes itself in
+ *   <os.tmpdir()>/dsh-add-to-terminal/instances/<instanceId>.json
+ * with its URL, bearer token, edition (`desktop` | `web`), profile and pid, so
+ * the extension can tell several hosts apart (DSH Desktop + `dsh web` can run
+ * side by side). A legacy `bridge.json` next to it is still maintained for
+ * older extension versions; it is never stolen from another live instance.
  *
  * Endpoints (all under `/dsh-add-to-terminal`):
- *   GET  /ping      any: "is the bridge behind this URL?" (used by the page
- *                   half before it opens a stream, so a page can never sit in
- *                   a hot SSE retry loop against a server that has no bridge)
+ *   GET  /ping      any: "is the bridge behind this URL?" plus this instance's
+ *                   identity (used by the page half before it opens a stream,
+ *                   and by the extension to label discovered bridges)
  *   GET  /targets   extension: list connected pages           (token)
  *   GET  /context   extension: the target page's session cwd   (token)
  *   POST /push      extension: deliver text to one page        (token)
  *   GET  /stream    page: SSE connection for one tab
- *   POST /present   page: report label / writability / focus
+ *   POST /present   page: report label / writability / focus / edition
  *   POST /ack       page: confirm the draft write
  *
  * Trust model: the Web server carries no authentication or origin policy of
  * its own, so this route owns both. Extension endpoints require the bearer
  * token and reject any request that carries an `Origin` (a browser could
  * otherwise post cross-origin without a preflight). Page endpoints require a
- * same-origin request. Nothing here can submit a prompt: the page only writes
- * the draft, exactly like typing.
+ * same-origin request; DSH Desktop forwards them with no `Origin` at all, so
+ * the same rule covers both editions. Nothing here can submit a prompt: the
+ * page only writes the draft, exactly like typing.
  *
  * Boot reliability: only `webServer` is a hard dependency, so the routes go up
  * as early as possible; the session query service is optional and only read
@@ -38,6 +44,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 const ROUTE = '/dsh-add-to-terminal';
@@ -46,6 +53,36 @@ const MAX_TEXT_CHARS = 20_000;
 const ACK_TIMEOUT_MS = 2500;
 const SSE_PING_MS = 25_000;
 const TOKEN_HEADER = 'x-dsh-bridge-token';
+/** Discovery schema: 1 = single legacy file, 2 = per-instance files + legacy. */
+const SCHEMA = 2;
+const FALLBACK_PLUGIN_VERSION = '0.3.0';
+/** A dead instance's file is only pruned once it is also this old. */
+const STALE_INSTANCE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Which DSH surface hosts this bridge. */
+type DshEdition = 'desktop' | 'web' | 'cli' | 'unknown';
+
+interface BridgeConfig {
+    /** Force the edition instead of detecting it (desktop hosts set no marker of their own beyond the env). */
+    edition?: DshEdition;
+    /** Override the legacy discovery path; the instance directory follows its parent. Tests use this. */
+    bridgeFile?: string;
+    /** Optional human label surfaced by /ping and the discovery file. */
+    label?: string;
+}
+
+interface Identity {
+    bridge: 'dsh-add-to-terminal';
+    schema: number;
+    instanceId: string;
+    edition: DshEdition;
+    profile?: string;
+    label?: string;
+    pid: number;
+    pluginVersion: string;
+    route: string;
+    time: number;
+}
 
 interface Connection {
     tabId: string;
@@ -53,6 +90,8 @@ interface Connection {
     label: string;
     writable: boolean;
     sessionId: string | null;
+    /** Edition the page reported (falls back to this host's edition). */
+    edition: DshEdition;
     /** Client build the page reported, for diagnosis. */
     client: string | null;
     /** How far the page's client half got, for diagnosis. */
@@ -93,7 +132,58 @@ interface CordisContext {
 
 export const name = 'dsh-add-to-terminal';
 
-export function apply(ctx: CordisContext): void {
+/** Package version stamped into discovery and /ping; falls back when the manifest is unreadable. */
+function pluginVersion(): string {
+    try {
+        const manifest = createRequire(import.meta.url)('../package.json') as { version?: unknown };
+        return typeof manifest.version === 'string' && manifest.version !== '' ? manifest.version : FALLBACK_PLUGIN_VERSION;
+    } catch {
+        return FALLBACK_PLUGIN_VERSION;
+    }
+}
+
+const PLUGIN_VERSION = pluginVersion();
+
+/**
+ * DSH Desktop forks its host process from Electron's Node mode, and the fork
+ * entry is always `.../dsh-desktop-host/lib/index.js`. That entry path is the
+ * reliable marker: `ELECTRON_RUN_AS_NODE` alone is too weak because anything
+ * the shell spawns in Node mode inherits it (a plain `node` run inside the
+ * desktop process tree included). `.send`/`.connected` cover a rewritten entry
+ * path, since the desktop host is the only DSH host started over IPC.
+ */
+function detectEdition(config: BridgeConfig | undefined): DshEdition {
+    if (config?.edition !== undefined) return config.edition;
+    const fromEnv = process.env.DSH_ADD_TO_TERMINAL_EDITION;
+    if (fromEnv === 'desktop' || fromEnv === 'web' || fromEnv === 'cli' || fromEnv === 'unknown') return fromEnv;
+    const entry = process.argv[1] ?? '';
+    if (/[\\/]dsh-desktop-host[\\/]lib[\\/]index\.js$/u.test(entry)) return 'desktop';
+    if (typeof process.send === 'function' && process.connected === true) return 'desktop';
+    return 'web';
+}
+
+/** The profile name when the host was started from `<DSH_HOME>/profiles/<name>`. */
+function detectProfile(): string | undefined {
+    try {
+        const cwd = process.cwd();
+        return path.basename(path.dirname(cwd)) === 'profiles' ? path.basename(cwd) : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Whether another process with this pid still exists (EPERM means "exists, not ours"). */
+function isPidAlive(pid: number): boolean {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
+}
+
+export function apply(ctx: CordisContext, config?: BridgeConfig): void {
     const resolved = ctx.get('webServer') as WebServerLike | undefined;
     if (resolved === undefined) {
         console.warn('[dsh-add-to-terminal] webServer service unavailable; bridge disabled');
@@ -110,14 +200,23 @@ export function apply(ctx: CordisContext): void {
     }
 
     const token = crypto.randomBytes(24).toString('hex');
+    const instanceId = crypto.randomUUID();
+    const edition = detectEdition(config);
+    const profile = detectProfile();
+    const startedAt = Date.now();
     const connections = new Map<string, Connection>();
     const pendingAcks = new Map<string, PendingAck>();
     // Overridable so a test run can never clobber a live instance's discovery file.
-    const discoveryFile = process.env.DSH_ADD_TO_TERMINAL_BRIDGE_FILE
+    const legacyFile = config?.bridgeFile
+        ?? process.env.DSH_ADD_TO_TERMINAL_BRIDGE_FILE
         ?? path.join(os.tmpdir(), 'dsh-add-to-terminal', 'bridge.json');
+    const discoveryRoot = path.dirname(legacyFile);
+    const instancesDir = path.join(discoveryRoot, 'instances');
+    const instanceFile = path.join(instancesDir, `${instanceId}.json`);
     let pingTimer: NodeJS.Timeout | null = null;
     let discoveryTimer: NodeJS.Timeout | null = null;
     let discoveryRetry: NodeJS.Timeout | null = null;
+    let published = false;
     let stopped = false;
 
     // ------------------------------------------------------------- helpers --
@@ -200,6 +299,10 @@ export function apply(ctx: CordisContext): void {
         return typeof value === 'string' ? value.slice(0, max) : '';
     }
 
+    function asEdition(value: unknown): DshEdition | undefined {
+        return value === 'desktop' || value === 'web' || value === 'cli' || value === 'unknown' ? value : undefined;
+    }
+
     // -------------------------------------------------------- registry -------
 
     function liveConnections(): Connection[] {
@@ -216,6 +319,7 @@ export function apply(ctx: CordisContext): void {
             label: conn.label,
             writable: conn.writable,
             sessionId: conn.sessionId,
+            edition: conn.edition,
             client: conn.client,
             stage: conn.stage,
             note: conn.note,
@@ -225,9 +329,24 @@ export function apply(ctx: CordisContext): void {
         };
     }
 
+    function identity(): Identity {
+        return {
+            bridge: 'dsh-add-to-terminal',
+            schema: SCHEMA,
+            instanceId,
+            edition,
+            ...(profile === undefined ? {} : { profile }),
+            ...(config?.label === undefined || config.label === '' ? {} : { label: config.label }),
+            pid: process.pid,
+            pluginVersion: PLUGIN_VERSION,
+            route: ROUTE,
+            time: Date.now(),
+        };
+    }
+
     function handlePing(req: IncomingMessage, res: ServerResponse): void {
         if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
-        sendJson(res, 200, { ok: true, bridge: 'dsh-add-to-terminal', route: ROUTE, time: Date.now() });
+        sendJson(res, 200, { ok: true, ...identity() });
     }
 
     function handleStream(req: IncomingMessage, res: ServerResponse): void {
@@ -263,6 +382,7 @@ export function apply(ctx: CordisContext): void {
             label: 'DSH 页面',
             writable: false,
             sessionId: null,
+            edition,
             client: null,
             stage: null,
             note: null,
@@ -292,7 +412,7 @@ export function apply(ctx: CordisContext): void {
         ensureDiscovery();
 
         try {
-            res.write(`event: hello\ndata: ${JSON.stringify({ tabId, route: ROUTE })}\n\n`);
+            res.write(`event: hello\ndata: ${JSON.stringify({ tabId, route: ROUTE, instanceId, edition })}\n\n`);
         } catch {
             cleanup();
         }
@@ -310,6 +430,8 @@ export function apply(ctx: CordisContext): void {
         if (typeof body.label === 'string' && body.label.trim() !== '') conn.label = body.label.trim().slice(0, 160);
         if (typeof body.writable === 'boolean') conn.writable = body.writable;
         if (body.sessionId === null || typeof body.sessionId === 'string') conn.sessionId = body.sessionId;
+        const reportedEdition = asEdition(body.edition);
+        if (reportedEdition !== undefined) conn.edition = reportedEdition;
         if (typeof body.client === 'string') conn.client = body.client.slice(0, 40);
         if (typeof body.stage === 'string') conn.stage = body.stage.slice(0, 40);
         if (typeof body.note === 'string') conn.note = body.note.slice(0, 280);
@@ -324,7 +446,13 @@ export function apply(ctx: CordisContext): void {
     function handleTargets(req: IncomingMessage, res: ServerResponse): void {
         if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
         if (!fromExtension(req)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
-        return sendJson(res, 200, { ok: true, route: ROUTE, targets: liveConnections().map(targetSummary), now: Date.now() });
+        return sendJson(res, 200, {
+            ok: true,
+            route: ROUTE,
+            bridge: { instanceId, edition, ...(profile === undefined ? {} : { profile }), pluginVersion: PLUGIN_VERSION },
+            targets: liveConnections().map(targetSummary),
+            now: Date.now(),
+        });
     }
 
     async function handleContext(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -398,6 +526,18 @@ export function apply(ctx: CordisContext): void {
         if (!fromExtension(req)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
         const body = await readJsonBody(req);
         if (body === undefined) return sendJson(res, 400, { ok: false, error: 'bad-body' });
+        // The extension routes a target to the bridge that reported it; a
+        // mismatched instance means its target list is stale.
+        const requestedInstance = textOf(body.instanceId, 64);
+        if (requestedInstance !== '' && requestedInstance !== instanceId) {
+            return sendJson(res, 200, {
+                ok: false,
+                delivered: false,
+                reason: 'wrong-instance',
+                instanceId,
+                targets: liveConnections().map(targetSummary),
+            });
+        }
         const text = typeof body.text === 'string' ? body.text : '';
         if (text.trim() === '') return sendJson(res, 400, { ok: false, error: 'empty-text' });
         if (text.length > MAX_TEXT_CHARS) return sendJson(res, 413, { ok: false, error: 'text-too-long' });
@@ -413,7 +553,7 @@ export function apply(ctx: CordisContext): void {
             return sendJson(res, 200, { ok: false, delivered: false, reason: 'not-writable', tabId: conn.tabId, label: conn.label });
         }
         const outcome = await pushToPage(conn, nonce, text);
-        return sendJson(res, 200, { ...outcome, tabId: conn.tabId, label: conn.label, sessionId: conn.sessionId });
+        return sendJson(res, 200, { ...outcome, tabId: conn.tabId, label: conn.label, sessionId: conn.sessionId, instanceId });
     }
 
     async function handleAck(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -456,41 +596,53 @@ export function apply(ctx: CordisContext): void {
 
     // ------------------------------------------------------ discovery -------
 
-    function writeDiscovery(attempt = 0): void {
-        if (stopped) return;
+    function discoveryPayload(): Record<string, unknown> {
         const port = Number(webServer.port ?? 0);
-        if (!Number.isFinite(port) || port === 0) {
-            if (attempt < 40) discoveryRetry = setTimeout(() => writeDiscovery(attempt + 1), 250);
-            return;
-        }
         const host = webServer.host === '0.0.0.0' ? '127.0.0.1' : (webServer.host ?? '127.0.0.1');
-        const payload = {
+        return {
+            schema: SCHEMA,
+            instanceId,
+            edition,
+            ...(profile === undefined ? {} : { profile }),
+            ...(config?.label === undefined || config.label === '' ? {} : { label: config.label }),
             url: `http://${host}:${port}`,
             port,
+            host,
             token,
             route: ROUTE,
             pid: process.pid,
+            startedAt,
             updatedAt: Date.now(),
+            pluginVersion: PLUGIN_VERSION,
         };
+    }
+
+    /** Write JSON through a private temp file so a reader never sees a half-written bridge. */
+    function writeJsonAtomic(file: string, payload: unknown): void {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const temp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
         try {
-            fs.mkdirSync(path.dirname(discoveryFile), { recursive: true });
-            fs.writeFileSync(discoveryFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+            fs.writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+            fs.renameSync(temp, file);
             try {
-                fs.chmodSync(discoveryFile, 0o600);
+                fs.chmodSync(file, 0o600);
             } catch {
                 /* best effort (Windows) */
             }
-            console.log(`[dsh-add-to-terminal] bridge ready at ${payload.url}${ROUTE} (discovery: ${discoveryFile})`);
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            console.warn(`[dsh-add-to-terminal] could not write ${discoveryFile}: ${message}`);
+            try {
+                fs.rmSync(temp, { force: true });
+            } catch {
+                /* best effort */
+            }
+            throw error;
         }
     }
 
-    /** Who owns the discovery file right now, if anyone. */
-    function discoveryOwner(): string | undefined {
+    /** Who owns the legacy discovery file right now, if anyone. */
+    function legacyOwner(): string | undefined {
         try {
-            const parsed = JSON.parse(fs.readFileSync(discoveryFile, 'utf8')) as { token?: unknown };
+            const parsed = JSON.parse(fs.readFileSync(legacyFile, 'utf8')) as { token?: unknown };
             return typeof parsed.token === 'string' ? parsed.token : undefined;
         } catch {
             return undefined;
@@ -498,23 +650,75 @@ export function apply(ctx: CordisContext): void {
     }
 
     /**
-     * Republish when the file is missing or unreadable, but never overwrite a
-     * different instance's file: a live reload can have two instances briefly
-     * alive, and the older one must not steal the extension's rendezvous.
+     * Publish this instance. The per-instance file is always ours; the legacy
+     * file is written only when nobody else owns it, so a live reload can have
+     * two instances briefly alive without the older one stealing the rendezvous
+     * older extension versions rely on.
+     */
+    function writeDiscovery(attempt = 0): void {
+        if (stopped) return;
+        const port = Number(webServer.port ?? 0);
+        if (!Number.isFinite(port) || port === 0) {
+            if (attempt < 40) discoveryRetry = setTimeout(() => writeDiscovery(attempt + 1), 250);
+            return;
+        }
+        const payload = discoveryPayload();
+        try {
+            writeJsonAtomic(instanceFile, payload);
+            if (legacyOwner() === undefined || legacyOwner() === token) writeJsonAtomic(legacyFile, payload);
+            if (!published) {
+                published = true;
+                const where = profile === undefined ? edition : `${edition}/${profile}`;
+                console.log(`[dsh-add-to-terminal] bridge ready at ${String(payload.url)}${ROUTE} (${where}, discovery: ${instanceFile})`);
+            }
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.warn(`[dsh-add-to-terminal] could not publish discovery in ${discoveryRoot}: ${message}`);
+        }
+    }
+
+    /**
+     * Republish when a file is missing or unreadable. Also the 30 s self-heal:
+     * a temp cleanup (or a lost race) must not disable the bridge for good.
      */
     function ensureDiscovery(): void {
         if (stopped) return;
-        const owner = discoveryOwner();
-        if (owner !== undefined && owner !== token) return;
         writeDiscovery();
     }
 
-    function removeDiscovery(): void {
-        // Same rule on the way out: a newer instance's file stays.
-        const owner = discoveryOwner();
-        if (owner !== token) return;
+    /** Remove a stale instance file left behind by a crashed host. */
+    function pruneInstances(): void {
         try {
-            fs.rmSync(discoveryFile, { force: true });
+            for (const entry of fs.readdirSync(instancesDir)) {
+                if (!entry.endsWith('.json')) continue;
+                const file = path.join(instancesDir, entry);
+                if (file === instanceFile) continue;
+                try {
+                    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { pid?: unknown; updatedAt?: unknown };
+                    const pid = Number(parsed.pid);
+                    const updatedAt = Number(parsed.updatedAt);
+                    if (isPidAlive(pid)) continue;
+                    if (Number.isFinite(updatedAt) && Date.now() - updatedAt < STALE_INSTANCE_MS) continue;
+                    fs.rmSync(file, { force: true });
+                } catch {
+                    /* unreadable: leave it for the extension to ignore */
+                }
+            }
+        } catch {
+            /* no directory yet */
+        }
+    }
+
+    function removeDiscovery(): void {
+        // Same rule on the way out: a newer instance's legacy file stays.
+        try {
+            fs.rmSync(instanceFile, { force: true });
+        } catch {
+            /* best effort */
+        }
+        if (legacyOwner() !== token) return;
+        try {
+            fs.rmSync(legacyFile, { force: true });
         } catch {
             /* best effort */
         }
@@ -547,13 +751,12 @@ export function apply(ctx: CordisContext): void {
     }, SSE_PING_MS);
     if (typeof pingTimer.unref === 'function') pingTimer.unref();
 
-    // Self-healing: the discovery file is the extension's only way in, so a
-    // temp cleanup (or a lost race) must not disable the bridge for good.
     discoveryTimer = setInterval(() => {
         ensureDiscovery();
     }, 30_000);
     if (typeof discoveryTimer.unref === 'function') discoveryTimer.unref();
 
+    pruneInstances();
     writeDiscovery();
 
     ctx.effect(() => () => {

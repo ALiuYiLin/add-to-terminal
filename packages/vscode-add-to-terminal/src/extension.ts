@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { DshSink, SinkResult, TerminalSink } from './sink';
+import { DshSink, SinkResult, TargetLocator, TerminalSink } from './sink';
 import { DshPanel, registerDshPanel } from './panel';
 
 /** One reference the user asked to deliver. Lines are 0-based and inclusive. */
@@ -231,7 +231,7 @@ function renderDsh(items: ReferenceItem[], cwd: string | undefined): string {
  *   DSH disconnected by the user  (panel/status-bar 断开)
  *   no DSH page in play           (bridge missing, DSH closed, no tab open)
  */
-async function deliver(items: ReferenceItem[], options: { tabId?: string } = {}): Promise<void> {
+async function deliver(items: ReferenceItem[], options: { target?: TargetLocator } = {}): Promise<void> {
     if (items.length === 0) {
         return;
     }
@@ -355,15 +355,16 @@ async function buildEditorItems(): Promise<ReferenceItem[] | undefined> {
 
 /**
  * Panel / Quick Pick entry: deliver the current selection to one exact DSH
- * page (the page the user just clicked in the sidebar).
+ * page (the page the user just clicked in the sidebar). `bridgeId` picks the
+ * DSH host when Desktop and Web are both publishing.
  */
-async function deliverSelectionToTarget(tabId: string): Promise<void> {
+async function deliverSelectionToTarget(tabId: string, bridgeId?: string): Promise<void> {
     const items = await buildEditorItems();
     if (items === undefined || items.length === 0) {
         vscode.window.setStatusBarMessage('Add to Terminal：已选定 DSH 页面（当前没有可投递的选区）', 4000);
         return;
     }
-    await deliver(items, { tabId });
+    await deliver(items, { target: { tabId, ...(bridgeId === undefined ? {} : { bridgeId }) } });
 }
 
 /**

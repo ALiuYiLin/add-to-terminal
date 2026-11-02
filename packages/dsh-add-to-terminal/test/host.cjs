@@ -148,7 +148,7 @@ async function main() {
         },
     };
 
-    const api = (method, pathname, payload, options = {}) =>
+    const request = (targetPort, method, pathname, payload, options = {}) =>
         new Promise((resolve, reject) => {
             const body = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload), 'utf8');
             const headers = {};
@@ -159,7 +159,7 @@ async function main() {
             if (options.token) headers['x-dsh-bridge-token'] = options.token;
             if (options.origin) headers.origin = options.origin;
             const request = http.request(
-                { hostname: '127.0.0.1', port, path: `${ROUTE}${pathname}`, method, headers },
+                { hostname: '127.0.0.1', port: targetPort, path: `${ROUTE}${pathname}`, method, headers },
                 (response) => {
                     const chunks = [];
                     response.on('data', (chunk) => chunks.push(chunk));
@@ -179,6 +179,7 @@ async function main() {
             if (body) request.write(body);
             request.end();
         });
+    const api = (method, pathname, payload, options = {}) => request(port, method, pathname, payload, options);
 
     // ------------------------------------------------------ load the plugin --
     const module = await import(pathToFileURL(HOST_PATH).href);
@@ -194,6 +195,27 @@ async function main() {
     const discovery = JSON.parse(fs.readFileSync(DISCOVERY, 'utf8'));
     check('host: discovery file carries url/port/token', discovery.port === port && discovery.url === `http://127.0.0.1:${port}` && typeof discovery.token === 'string' && discovery.token.length > 20, discovery);
     const token = discovery.token;
+
+    const instancesDir = path.join(path.dirname(DISCOVERY), 'instances');
+    const instanceFile = path.join(instancesDir, `${discovery.instanceId}.json`);
+    check(
+        'host: discovery is schema 2 with an instance id and an edition',
+        discovery.schema === 2 && typeof discovery.instanceId === 'string' && discovery.instanceId.length > 10 && discovery.edition === 'web',
+        discovery
+    );
+    check('host: a per-instance file sits next to the legacy file', fs.existsSync(instanceFile), instanceFile);
+    const instancePayload = fs.existsSync(instanceFile) ? JSON.parse(fs.readFileSync(instanceFile, 'utf8')) : {};
+    check(
+        'host: the instance file matches the legacy rendezvous',
+        instancePayload.token === discovery.token && instancePayload.instanceId === discovery.instanceId && instancePayload.port === discovery.port,
+        instancePayload
+    );
+    const packageVersion = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
+    check(
+        'host: /ping reports the instance identity and package version',
+        ping.json?.instanceId === discovery.instanceId && ping.json?.edition === 'web' && ping.json?.schema === 2 && ping.json?.pluginVersion === packageVersion,
+        { ping: ping.json, packageVersion }
+    );
 
     // ------------------------------------------------------- auth / origin --
     check('host: /targets without a token is 401', (await api('GET', '/targets')).status === 401);
@@ -226,6 +248,13 @@ async function main() {
     const pushed = await pushPromise;
     check('host: ack turns the push into delivered:true', pushed.json?.ok === true && pushed.json.delivered === true, pushed.json);
     check('host: the push response names the target', pushed.json?.label === 'docs.10coding-demos · 线性代数讲义', pushed.json?.label);
+
+    const wrongInstance = await api('POST', '/push', { instanceId: 'another-instance', tabId, text: '@x.ts:4', nonce: 'n6' }, { token });
+    check(
+        'host: a push for a different instance is refused without touching the page',
+        wrongInstance.json?.reason === 'wrong-instance' && wrongInstance.json?.instanceId === discovery.instanceId && page.items.length === 1,
+        { json: wrongInstance.json, items: page.items.length }
+    );
 
     // ------------------------------------------------------------ /context --
     sessionQuery = { async filterSessions() { return [{ header: { cwd: SESSION_CWD } }]; } };
@@ -261,11 +290,71 @@ async function main() {
     const waited = Date.now() - started;
     check('host: a silent page ends as no-ack after the timeout', noAck.json?.reason === 'no-ack' && waited >= 2300, { json: noAck.json, waited });
 
+    // ------------------------------------------------- second instance ------
+    // DSH Desktop and `dsh web` may run at the same time. A second host in this
+    // process (its own server, its own discovery root) must publish its own
+    // instance file without stealing the first one's legacy rendezvous.
+    const secondRoutes = new Map();
+    const secondServer = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://x').pathname;
+        const handler = secondRoutes.get(pathname);
+        if (handler === undefined) {
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<!doctype html><title>DSH</title>');
+            return;
+        }
+        void handler(req, res);
+    });
+    await new Promise((resolve) => secondServer.listen(0, '127.0.0.1', resolve));
+    const secondPort = secondServer.address().port;
+    let secondDispose = () => {};
+    module.apply({
+        get(name) {
+            if (name === 'webServer') {
+                return {
+                    port: secondPort,
+                    host: '127.0.0.1',
+                    register(route) {
+                        secondRoutes.set(route.path, route.handler);
+                        return () => secondRoutes.delete(route.path);
+                    },
+                };
+            }
+            return undefined;
+        },
+        effect(callback) {
+            secondDispose = callback();
+            return () => {};
+        },
+    }, { edition: 'desktop' });
+    const secondPing = await request(secondPort, 'GET', '/ping');
+    const secondId = secondPing.json?.instanceId;
+    const secondFile = path.join(instancesDir, `${secondId}.json`);
+    check(
+        'host: a second instance publishes its own file and its own edition',
+        typeof secondId === 'string' && secondId !== discovery.instanceId && secondPing.json?.edition === 'desktop' && fs.existsSync(secondFile),
+        { secondId, edition: secondPing.json?.edition, file: secondFile }
+    );
+    check(
+        'host: the second instance leaves the legacy file to the first',
+        JSON.parse(fs.readFileSync(DISCOVERY, 'utf8')).token === discovery.token,
+        DISCOVERY
+    );
+    secondDispose();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    check(
+        'host: disposing the second instance removes only its own file',
+        fs.existsSync(secondFile) === false && fs.existsSync(DISCOVERY) === true,
+        { secondFile: fs.existsSync(secondFile), legacy: fs.existsSync(DISCOVERY) }
+    );
+    secondServer.close();
+
     // ----------------------------------------------------------- dispose ----
     reloaded.close();
     dispose();
     await new Promise((resolve) => setTimeout(resolve, 50));
     check('host: dispose removes the discovery file', fs.existsSync(DISCOVERY) === false, DISCOVERY);
+    check('host: dispose removes the per-instance file', fs.existsSync(instanceFile) === false, instanceFile);
     const afterDispose = await api('GET', '/ping');
     check('host: dispose unregisters the routes (fallback answers again)', afterDispose.json === undefined && afterDispose.text.includes('<!doctype html>'), afterDispose.status);
 

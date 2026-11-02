@@ -1,12 +1,13 @@
 # Add to Terminal × DSH Web —— 选中代码一键送进 DSH 输入框（设计与实现记录）
 > **关于本文档** —— 这是 Add to Terminal × DSH Web 桥接的完整记录：方案对比 → 定稿 → 实现 → 两次线上事故复盘。
 >
-> - 当前状态：插件 `packages/dsh-add-to-terminal`（0.2.1）+ 扩展 `packages/vscode-add-to-terminal`（0.5.0）；
+> - 当前状态：插件 `packages/dsh-add-to-terminal`（0.3.0）+ 扩展 `packages/vscode-add-to-terminal`（0.6.0）；
 > - 文中出现的 `E:\code3\dsh-info\...` 是**搬迁前的历史路径**：本仓库现在是 pnpm monorepo，插件在 `packages/dsh-add-to-terminal`；
 > - 给 DSH 写插件的同学，建议直接读 **附录 F / 附录 G**（启动被拒与页面卡死的根因、以及零 pnpm 的可用装法）；
+> - **DSH 桌面版（Electron）的兼容设计与实现方案见附录 H（2026-11-02）**：同一套三段桥在桌面版可用，真正要改的是"发现层多实例 + 桌面/网页区分 + 焦点"；
 > - 文中提到的 `verify-*.cjs` 是机器相关的验证脚本，放在单独的 `dsh-info` 仓库；插件自带的两套离线套件已随包放在 `packages/dsh-add-to-terminal/test/`。
 
-> 状态：已实现（插件 0.2.1 + 扩展 0.5.0）。本文保留从方案讨论到线上事故复盘的完整过程。
+> 状态：已实现（插件 0.3.0 + 扩展 0.6.0；桌面版兼容见附录 H）。本文保留从方案讨论到线上事故复盘的完整过程。
 > 目标：VS Code 里选中代码 / 右键文件 / 点灯泡修复项 → 一次点击 → DSH Web 的**输入框草稿**里出现引用文本，未提交，用户补一句话再回车。
 
 ---
@@ -795,4 +796,470 @@ POST /push → {"ok":true,"delivered":true,…}   9 ms
 - 页面半的改动**可能**需要刷新页面或重启才能生效（HMR 换不掉旧产物，实测）；
 - 扩展侧 0.5.0 的"断开"是持久状态：桥接恢复后要在面板里点一次页面或用状态栏重连；
 - 回滚 = 删掉 patch 里那 4 行（live 生效，不用重启）。
+
+---
+
+# 附录 H：DSH 桌面版兼容（2026-11-02，核对 desktop 0.2.1-rc.3）
+
+> 需求：DSH 桌面版已发布，`add to terminal` 要能把引用送进**桌面版窗口的输入框**。
+> 本文基于本机安装的桌面版运行时（`D:\dev\DeepSeek Harness\resources\app.asar`，版本 `0.2.1-rc.3`）**逐条读源码 + 本机实测**得出，不是推测。
+> 结论先行：**传输方式不用换**——桌面版页面就是同一个 web 前端，跑在 `dsh-app://app` 下，页面里的相对路径 SSE 会被 Electron 主进程转发到宿主；composer 槽位与 `inputActions` 也完全一样。真正要改的是**发现层（多实例）、桌面/网页区分、焦点与文案**，以及**安装位置改成 `desktop` profile**。
+
+## H.0 结论速览
+
+| # | 结论 | 依据 |
+|---|---|---|
+| 1 | 桌面版 = Electron 壳 + **同一套** `dsh-base` + `dsh-web-app`；宿主仍是带 `webServer` 的 DSH profile（名字就叫 `desktop`） | `dsh-desktop-host/lib/index.js` 用 `runProfile({ profile: 'desktop', ... })` 启动；profile 目录 `%DSH_HOME%\profiles\desktop` |
+| 2 | 页面 origin 是 `dsh-app://app`，不是 `http://127.0.0.1:<port>`；页面发出的请求由 Electron 主进程 `forwardWebRequest` **转发**给宿主（附 cookie、删 Origin、保留流式响应） | `lib/main.js`：`protocol.handle` / `forwardWebRequest`；`protocol.registerSchemesAsPrivileged({ standard, secure, supportFetchAPI, corsEnabled, stream })` |
+| 3 | 因此**页面半的 SSE 不需要改传输**：`/dsh-add-to-terminal/stream` 相对路径会变成 `dsh-app://app/dsh-add-to-terminal/stream` 并被转发 | 同版本 `client-hmr` 的页面半就是 `EventSource('plugins/events')`（文档相对路由）走同一条路，属于**生产在用的强证据** |
+| 4 | composer 槽位 `conversation.input.left` 与 `inputActions`（`captureInsertion` / `insertText` / `setDraft` / `submit` …）在桌面版页面里**一模一样** | 本机 client Inspect 实测该槽位的 `standardProps` 含 `inputActions`/`useInput`/`sessionId`；`dsh-client-ui-conversation/lib/client.js` 的 `actions` 实现一致 |
+| 5 | 扩展端点（自定义路由）**不受** `/api` 网关鉴权：本机实测未注册的桥接路径返回 `404`，而 `/` 与 `/api/bogus` 返回 `401` | `curl http://127.0.0.1:53625/dsh-add-to-terminal/ping` → 404 |
+| 6 | 桌面版**没有**"原生投递入口"：`dsh://open` 只聚焦窗口，不带 payload；preload 的 `dshDesktop` 只有 browser/deviceInfo/keyboard/shortcuts/updates | `lib/main.js` 的 `open-url`/`second-instance` 只调 `focusPrimaryWindow()`；`lib/preload-app.cjs` |
+| 7 | 桌面版是**单实例单主窗口**；`dsh://` 协议已注册（`HKCU\Software\Classes\dsh` → `DeepSeek Harness.exe "%1"`），`dsh://open` 能把它带到前台 | 本机注册表实测 + `claimDesktopSingleInstance(app, () => focusPrimaryWindow())` |
+| 8 | 窗口标题跟随 `document.title`（本机窗口标题就是会话标题）→ 页面半的 `●` 闪烁标记在桌面版**依然可见**（任务栏/标题） | `Get-Process` 的 `MainWindowTitle` 实测 |
+
+所以"兼容"实际是四件事：**装到 desktop profile** → **发现层支持多实例** → **桌面/网页区分（标签、状态栏）** → **焦点（`dsh://open`）**。M1 甚至只是"装对地方"，不需要改一行代码。
+
+## H.1 核对细节（给实现者的事实表）
+
+### H.1.1 启动与端口
+
+```
+桌面版 Electron 主进程
+  └─ spawn(Electron.exe --expose-internals dsh-desktop-host/lib/index.js <runtimeDir> <profileDir> …)
+       cwd  = %DSH_HOME%\profiles\desktop
+       env  = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+       argv = --no-open --host 127.0.0.1 --port 0        ← 端口随机
+       ↳ runProfile({ profile: 'desktop', resolvedProfile, patchFiles: [] })
+       ↳ ctx.connection.authenticatedUrl(`http://127.0.0.1:${ctx.webServer.port}`)  → process.send({type:'ready', url, injections})
+```
+
+- **端口每次启动都变**（`--port 0`）→ 扩展只能靠发现文件，这一条与 Web 版一致，现有设计不用动。
+- 宿主 URL 带一次性 token（换 cookie）；但**自定义路由不在鉴权范围内**（见 H.0 第 5 条），扩展直接 `http://127.0.0.1:<port>` + 自己的 bridge token 即可。
+- 桌面版不传 `patchFiles`，只读 `%DSH_HOME%\profiles\desktop\cordis.patch.yml` + 该 profile `package.json` 的 bundles —— 与 `dsh web` 的加载规则相同，所以插件装法只是"profile 名换掉"。
+
+### H.1.2 页面：`dsh-app://app`
+
+```js
+// lib/main.js
+protocol.registerSchemesAsPrivileged([{ scheme: 'dsh-app', privileges: {
+  standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true, codeCache: true,
+}}])
+
+protocol.handle('dsh-app', (request) => {
+  if (url.hostname === 'app') {
+    if (路径是 /、/index.html、/assets/*、favicon、manifest) return serveWebDocument(前端 dist)
+    return forwardWebRequest(request, hostUrl, hostCookie)     // 其余全部转发给宿主
+  }
+})
+
+async function forwardWebRequest(request, host, cookie) {
+  // 只接受无 Origin 或 Origin === 'dsh-app://app'
+  // 删除 host / origin / cookie / sec-fetch-site，写入 host 自己的 cookie
+  const response = await fetch(target, { method, headers, body, duplex: 'half', signal })
+  // 去掉 set-cookie / content-encoding / content-length / transfer-encoding …
+  return new Response(response.body, { status, headers })      // body 直接透传 = 流式
+}
+```
+
+对桥接的直接影响：
+
+- 页面发 `/dsh-add-to-terminal/ping` → 被转发到宿主 → 命中插件路由。**不需要 CORS**，因为对页面来说仍是同源（`dsh-app://app`）。
+- 转发时 **Origin 被删掉**，宿主里 `sameOrigin()`（无 Origin 即通过）对页面路由依然成立；`fromExtension()`（要求"没有 Origin"）也依然成立——两条守卫都不用改。
+- **流式透传**被显式保留（`new Response(response.body)`），加上宿主的 SSE 响应本身带 `Cache-Control: no-cache, no-transform`，压缩中间件不会缓冲它。
+- 同版本的 `dsh-web-app` 里 `client-hmr` 是**常驻行**（patch 注释：always mounted），它的页面半在桌面版里执行的就是 `new EventSource('plugins/events')`（文档相对路径）→ 这是"SSE over 转发"在本产品里每天跑着的现实证据。装好插件后建议仍按 H.6 实测一次。
+
+### H.1.3 composer 与写入
+
+本机（就是当前这个桌面窗口）用 client Inspect 查 `conversation.input.left`：
+
+```
+kind: list, scope: session, replaceRisk: none
+standardProps: useRemoteAccess / useSessions / useSessionStatus / useChat / useConversation /
+               useInput / inputActions / sessionId / useProjection / useTrajectory …
+```
+
+`dsh-client-ui-conversation/lib/client.js`（0.2.1-rc.3）里的公开动作面：
+
+```js
+actions = {
+  captureInsertion: () => ({ ...this.caretSpan(), draftRev: this.rev }),
+  insertText: (text, span) => { if (phase === 'adjudicating' || phase === 'submitting' || disposed) return false;
+                                if (span.draftRev !== this.rev) return false;
+                                return this.draftEditor.insertAsyncText(span, text) },
+  setDraft: (text) => this.setDraft(text),
+  persistDraft, addAttachments, removeAttachment, pruneAttachments,
+  submit: () => this.submit('queue'),
+}
+```
+
+与 0.2.1 的 Web 版完全相同，**页面半的写草稿逻辑零改动**。
+
+### H.1.4 客户端插件加载
+
+- `dsh-client-modules` 只接受 `dsh.client.platform === 'web'`（源码：`if (decl === undefined || decl.platform !== 'web') { this.pkgMeta.set(sourceKey, null); return null }`）→ 插件 `package.json` 的 `dsh.client.platform: 'web'` **不用改**。
+- 该服务把 `/plugins/*` 挂到 `webServer`，并通过 `webserver/index-inject` 贡献注入行；桌面版把这批注入行经 IPC 交给页面（`dshDesktopBoot.ready() → { injections, streamBaseUrl }`），页面逐个 `<script>` 加载。
+- 结论：桌面版加载页面半的机制与 Web 完全一致；`dsh-app` 前端的 `__DSH_TRANSPORT__ = { ownsHost: true, streamBaseUrl }` 只影响应用自己的流（WS 直连），不影响插件的 `EventSource`。
+
+### H.1.5 发现文件现状为什么不够
+
+`src/host.ts` 现在只有一个发现文件：`%TEMP%\dsh-add-to-terminal\bridge.json`，且 `ensureDiscovery()` **不会覆盖别的实例的 token**（历史上为了避免 live reload 抢文件）：
+
+```ts
+function ensureDiscovery() {
+  const owner = discoveryOwner();
+  if (owner !== undefined && owner !== token) return;   // 别人占着就不写
+  writeDiscovery();
+}
+```
+
+桌面版发布后，"桌面版 + `dsh web` 同时在跑"是**正常用法**（桌面版装一个 profile、浏览器版装另一个 profile）。此时后启动的实例永远不发布 → 扩展只看到先启动的那个实例：
+
+- 桌面版页面连的是**自己**宿主的 `/stream`（相对路径），登记在桌面实例；
+- 扩展只查先启动的实例的 `/targets` → 桌面页面**不出现在面板里**；
+- `push { tabId }` 打到错误实例 → `not-connected`；
+- 反过来也成立（先启动桌面版时，浏览器页面隐身）。
+
+这是**唯一的功能性阻塞点**，必须改发现层（M2）。M1（只跑桌面版一个实例）不受影响。
+
+### H.1.6 焦点
+
+| 形态 | 能用的手段 | 不能用的手段 |
+|---|---|---|
+| Web（浏览器） | `openExternal(裸 URL)`（默认关，见附录 E 0.4.0 的事故） | 带 `#fragment` 的深链 → 每次多开一个标签页 |
+| Desktop | `dsh://open`（协议已注册；macOS `open-url`、Windows `second-instance` 都落到 `focusPrimaryWindow()`） | `openExternal(http url)`（会交给默认浏览器，反而开一个浏览器页面）；页面里 `window.focus()`（不可靠） |
+
+注意：`dsh://open` 在**桌面版没运行时会把应用启动起来**（然后显示欢迎页/主窗口）。所以它只能用于"用户显式要求打开/聚焦"的场景（`dshFocus` 开启、或面板空态里的"打开 DSH 桌面版"按钮），不要在每次投递后无脑调用。
+
+## H.2 目标与不变量
+
+1. **仍然只写草稿、不提交**；桌面版没有例外。
+2. **页面半零配置**：不知道端口、不知道 token，一律相对路径；桌面版靠 `dsh-app` 转发，Web 版靠同源。
+3. **扩展半零配置**：从发现目录自动发现；`addToTerminal.dshUrl` / `dshToken` 仍可覆盖（调试用）。
+4. **没有 DSH 时静默回退终端**（附录 E 0.5.0 的语义）不变；桌面版没装插件 = 没有 DSH = 静默回退。
+5. **多宿主不串台**：同一台机器上桌面版 + 浏览器版（甚至两个不同端口的 `dsh web`）同时存在时，扩展能分别列出、分别投递、记住目标。
+6. 对**旧版扩展**保持可用：老扩展只认 `bridge.json`，插件仍写它（最后一个实例赢）。
+7. **一份代码同时服务 Web 与桌面版**：不引入第二个插件包、不引入桌面版专属分支（`edition` 只影响文案/焦点/判定，不影响写入链路）。
+
+## H.3 设计
+
+### H.3.1 组件图（桌面版）
+
+```
+VS Code 扩展 ──POST(loopback, x-dsh-bridge-token)──▶ 桌面版宿主进程（bridge 路由）
+                                                       │ SSE
+                                                       ▼
+                              Electron 主进程 forwardWebRequest（补 cookie、删 Origin、流式透传）
+                                                       │
+                                                       ▼
+                              桌面版页面 dsh-app://app  ·  conversation.input.left 占用者
+                                                       │
+                                                       ▼
+                                                 composer 草稿
+```
+
+与 Web 版相比只多了一段"Electron 转发"，而这层对插件是透明的。
+
+### H.3.2 发现层：单文件 → 每实例一文件（核心改动）
+
+```
+%TEMP%\dsh-add-to-terminal\
+  bridge.json                      ← legacy：最后一个启动的实例（旧扩展仍可用）
+  instances\
+    6f2d9c1e-….json                ← 每个宿主进程一个；内容不可变，只有 updatedAt 自愈刷新
+    b41a7e02-….json
+```
+
+实例文件（schema 2）：
+
+```jsonc
+{
+  "schema": 2,
+  "instanceId": "6f2d9c1e-5b3a-4c1d-9a77-2f0d8b1c3e44",
+  "edition": "desktop",            // desktop | web | cli | unknown
+  "profile": "desktop",            // 可选：cwd 在 <DSH_HOME>/profiles/<name> 时取 <name>
+  "url": "http://127.0.0.1:53625",
+  "port": 53625,
+  "host": "127.0.0.1",
+  "token": "…",
+  "route": "/dsh-add-to-terminal",
+  "pid": 12345,
+  "startedAt": 1762000000000,
+  "updatedAt": 1762000123000,
+  "pluginVersion": "0.3.0",
+  "dshVersion": "0.2.1-rc.3"
+}
+```
+
+写入规则：
+
+- 用 `tmp + rename` 原子写；`updatedAt` 由现有 30s 自愈定时器刷新。
+- `dispose` 只删**自己的**实例文件；legacy `bridge.json` 仅当 token 是自己的才删（沿用现有 `discoveryOwner()` 规则）。
+- 允许用 `DSH_ADD_TO_TERMINAL_BRIDGE_FILE` 覆盖 legacy 路径（现有测试在用）；实例目录随 legacy 文件所在目录走（`<legacy 目录>\instances\`），测试互不干扰。
+- 可选：启动时清扫 `instances` 里 pid 已退出且 `updatedAt` 超过 1 天的文件；扩展侧也会过滤，双保险。
+
+扩展侧发现算法：
+
+```ts
+// 1) 读 <bridge dir>\instances\*.json，按 instanceId 去重；老文件缺失时回退读 bridge.json（schema 1）
+// 2) 并发 GET <url>/ping（600ms 超时），只保留 ping 成功且 bridge === 'dsh-add-to-terminal' 的
+// 3) 用 ping 返回的 instanceId/edition/profile 覆盖文件里的值（文件可能被手改或过期）
+// 4) pid 存活检查（process.kill(pid, 0)）作为廉价预过滤；失败只跳过、不报错
+```
+
+为什么不用别的方案：
+
+| 方案 | 问题 |
+|---|---|
+| 每 profile 一个文件（`desktop.json`/`web.json`） | 同一 profile 跑两个 `dsh web`（不同端口）仍冲突；将来多桌面 profile 也不行 |
+| 一个文件里存数组 + 跨进程锁 | 需要读-改-写 + 锁，复杂且易被异常退出卡住；每实例一文件天然无竞争 |
+| 只让扩展扫端口 | 端口随机、扫全端口既慢又像扫描器；被防火墙/安全软件误判 |
+
+### H.3.3 协议增量（向后兼容）
+
+```jsonc
+// GET /dsh-add-to-terminal/ping   （公开，页面用它决定是否开流）
+{ "ok": true, "bridge": "dsh-add-to-terminal", "schema": 2,
+  "instanceId": "6f2d…", "edition": "desktop", "profile": "desktop",
+  "pid": 12345, "pluginVersion": "0.3.0", "time": 1762000123000 }
+
+// GET /dsh-add-to-terminal/targets   （token）
+{ "ok": true,
+  "bridge": { "instanceId": "6f2d…", "edition": "desktop", "profile": "desktop", "pluginVersion": "0.3.0" },
+  "targets": [ { "tabId": "4eb1c0de", "label": "dsh-info · 选中代码…",
+                 "writable": true, "sessionId": "session-…", "edition": "desktop",
+                 "client": "ts-0.3.0", "stage": "seated", "note": null,
+                 "focused": true, "connectedAt": 1762…, "lastFocusAt": 1762… } ],
+  "now": 1762000123000 }
+
+// POST /dsh-add-to-terminal/push   （token）
+{ "instanceId": "6f2d…", "tabId": "4eb1c0de", "text": "@src/app.ts:42-58", "nonce": "…" }
+// instanceId 与当前实例不一致 → { ok:false, delivered:false, reason:"wrong-instance" }
+// （防止扩展把 tabId 路由到错误的宿主；不传 instanceId 时行为不变）
+```
+
+`/stream`、`/present`、`/ack`、`/context` 不变；`present` 可选多带 `edition`（宿主以自报为准即可）。
+
+### H.3.4 扩展端数据模型
+
+```ts
+export type DshEdition = 'desktop' | 'web' | 'cli' | 'unknown';
+
+export interface BridgeInstance {
+  id: string;            // instanceId；schema 1 的 legacy 文件用 `legacy:<token 前 8 位>` 合成
+  url: string;           // http://127.0.0.1:<port>
+  token: string;
+  edition: DshEdition;
+  profile?: string;
+  pluginVersion?: string;
+}
+
+/** 一个可投递目标 = 某实例上的某页面 */
+export interface TargetRef {
+  bridge: BridgeInstance;
+  target: DshTarget;     // tabId/label/writable/sessionId/edition/stage…
+  key: string;           // `${bridge.id}::${target.tabId}`，用于记住目标
+}
+```
+
+- `listTargets()` → `{ bridges, targets: TargetRef[], notes }`；面板渲染时按 `bridge.id` 分组（>1 个实例时显示分组，单实例时平铺）。
+- 记住目标：`workspaceState` 存 `{ bridgeId, tabId }`（字段 `addToTerminal.dshTarget`，保留旧 `dshTargetTabId` 读取做迁移）。桌面版宿主重启后 `instanceId` 与页面 `tabId`（`sessionStorage`）都会变，旧目标自然失效 → 按现有规则回落到"唯一可写页面/最近聚焦页面"，不静默改投别的实例。
+- 投递：按目标所在实例的 `url/token` 发 `/push`；`/context` 同理。**不再"先解析唯一桥再找目标"**。
+- 焦点（仅在 `dshFocus === true` 且投递成功时）：
+  ```ts
+  const focusTarget = bridge.edition === 'desktop'
+      ? vscode.Uri.parse('dsh://open')        // 拉起/聚焦桌面版窗口
+      : vscode.Uri.parse(bridge.url);         // Web：裸地址（沿用 0.4.0 的结论）
+  void vscode.env.openExternal(focusTarget).then(undefined, () => undefined);
+  ```
+  `openExternal` 对注册过的自定义 scheme 一般可用；失败时回退 `child_process.execFile`（Windows：`cmd /c start "" "dsh://open"`；macOS：`open dsh://open`）。
+- 呈现（实现取扁平列表 + 行首徽标，见 H.11 第 1 条取舍）：
+  - 面板行 `description`：`桌面 · 当前目标 · 可写` / `网页 · 可写` / `桌面 · 无输入框`；
+  - 图标：当前目标仍用 `plug`；非当前用 `device-desktop`（桌面）/ `globe`（网页）；不可写 `circle-slash`；
+  - 状态栏：`$(plug) DSH 桌面: dsh-info · 标题` / `$(plug) DSH 网页: …`；多实例时可简写 `$(plug) DSH: 桌面 · 标题`；
+  - Quick Pick：`$(device-desktop) 桌面 · 工作区 · 标题`，`detail` 带 `127.0.0.1:53625 · #4eb1`。
+- 空态：如果发现**只有桌面版实例但没有页面**（比如窗口在欢迎页），空态提示从"在浏览器打开 DSH Web"改成"打开 DSH 桌面版"，点击执行 `dsh://open`。
+
+### H.3.5 页面半
+
+只加一个字段与一处判定，传输与写入不动：
+
+```ts
+// 桌面版页面跑在 dsh-app://app 下；window.dshDesktop 只在主框架、且仅桌面版注入，作为次判据
+const EDITION: DshEdition =
+    typeof location !== 'undefined' && location.protocol === 'dsh-app:' ? 'desktop' : 'web';
+
+// present() 里加：edition: EDITION
+// CLIENT_VERSION 升到 ts-0.3.0（/targets 的 client 字段用于判断页面在跑哪一版产物）
+```
+
+`label` 仍然是 `工作区 · 标题`（桌面版工作区/会话语义相同）；`tabId` 仍走 `sessionStorage`（桌面版单窗口，等价于"一个页面实例"）。`●` 标题闪烁保留——桌面版窗口标题跟随 `document.title`，实测可见。
+
+### H.3.6 安装与升级（用户侧）
+
+| 场景 | 做法 |
+|---|---|
+| 只用桌面版 | 桌面版 **设置 → 插件** 启用 `dsh-add-to-terminal`（当前 profile 就是 `desktop`）；或装好 `dsh` 命令后 `dsh plugin --profile desktop add dsh-add-to-terminal` |
+| 桌面版 + 浏览器版都用 | 两个 profile 各装一次：`--profile desktop` 与 `--profile web`；扩展会同时列出两个实例 |
+| 开发调试（零 pnpm） | `%DSH_HOME%\profiles\desktop\cordis.patch.yml` 加文件路径行（附录 G 的写法），live 生效 |
+| 更新 | 桌面版自动更新不影响 profile 里已装的插件；插件升级按同一入口；**页面半改动需重启桌面版**（沿用附录 G 的结论） |
+
+> 本机现状：只有 `desktop` 一个 profile，且 `dsh` 未在 PATH 上；`%TEMP%\dsh-add-to-terminal` 不存在 → 现在扩展处于"只发终端"状态。要验证 H.6，需要在桌面版里启用插件。
+
+## H.4 代码落点
+
+| 文件 | 改动 | 关键点 |
+|---|---|---|
+| `packages/dsh-add-to-terminal/src/host.ts` | ① `detectEdition()`/`detectProfile()` ② 实例文件写入/删除 ③ `/ping` 带 identity ④ `/targets` 带 bridge 元数据 ⑤ `/push` 校验 `instanceId` | 现有 `writeDiscovery/ensureDiscovery/removeDiscovery` 抽成 `publish()`：写实例文件 + legacy；`DSH_ADD_TO_TERMINAL_BRIDGE_FILE` 语义保留 |
+| `packages/dsh-add-to-terminal/src/client.ts` | `EDITION` + `present()` 多一个字段；`CLIENT_VERSION` 升级 | 不改 URL、不改写入、不改重连 |
+| `packages/dsh-add-to-terminal/src/ambient.d.ts` | `DshTarget.edition`、`DshEdition`、`BridgeItem` 不变 | 两半共用类型 |
+| `packages/vscode-add-to-terminal/src/sink.ts` | `listBridges()` / `probeBridge()` / `listTargets()` 返回 `TargetRef[]`；`DshSink.send(render, { target })`；焦点分支 | 保留 `resolveBridge()` 作为"配置覆盖"分支（只返回一个实例） |
+| `packages/vscode-add-to-terminal/src/panel.ts` | 行/图标/状态栏/Quick Pick 的桌面/网页区分；空态按钮 | `activeTarget()` 返回 `TargetRef` |
+| `packages/vscode-add-to-terminal/src/extension.ts` | `deliverSelectionToTarget(ref)` 传 `TargetRef`；`deliver(items, { target })` | 终端回退逻辑不动 |
+| `packages/vscode-add-to-terminal/package.json` | `addToTerminal.dshFocus` 文案补充桌面版语义；新增命令 `addToTerminal.openDsh`（聚焦/打开桌面版，可选） | 不新增必填配置 |
+| `packages/dsh-add-to-terminal/test/host.cjs` | +6：identity、实例文件、legacy 文件、dispose 清理、`instanceId` 不符、双实例并存 | 用临时目录，绝不碰真实 bridge.json |
+| `packages/dsh-add-to-terminal/test/client.cjs` | +2：`dsh-app:` → `edition: 'desktop'`；`http(s):` → `'web'` | stub `location` |
+| 文档 | 本附录 + 两处 README 安装说明 + CHANGELOG（0.3.0 / 0.6.0） | — |
+
+关键片段（计划；示意，不是现状）：
+
+```ts
+// host.ts
+const DISCOVERY_ROOT = path.dirname(legacyFile);            // <tmp>\dsh-add-to-terminal
+const INSTANCES_DIR = path.join(DISCOVERY_ROOT, 'instances');
+const instanceId = crypto.randomUUID();
+// 桌面版宿主子进程固定带 ELECTRON_RUN_AS_NODE=1（见 H.1.1）；也可用配置项覆盖
+const edition = config.edition ?? (process.env.ELECTRON_RUN_AS_NODE === '1' ? 'desktop' : 'web');
+// 桌面版宿主的 cwd 就是 %DSH_HOME%\profiles\desktop，顺带把 profile 名记下来
+const cwd = process.cwd();
+const profile = path.basename(path.dirname(cwd)) === 'profiles' ? path.basename(cwd) : undefined;
+
+function publish(): void {
+  const payload = { schema: 2, instanceId, edition, profile, url, port, host, token, route: ROUTE,
+                    pid: process.pid, startedAt, updatedAt: Date.now(), pluginVersion: PLUGIN_VERSION };
+  atomicWrite(path.join(INSTANCES_DIR, `${instanceId}.json`), payload);
+  if (legacyOwnerAbsentOrSelf()) atomicWrite(legacyFile, payload);   // 旧扩展仍可用
+}
+```
+
+```ts
+// extension sink.ts
+async function listTargets(): Promise<{ targets: TargetRef[]; problem?: string }> {
+  const bridges = await discoverBridges();                 // 文件 + /ping 探测，并发、600ms
+  const perBridge = await Promise.all(bridges.map(async (bridge) => ({ bridge, ...(await fetchTargets(bridge)) })));
+  return { targets: perBridge.flatMap(({ bridge, targets }) =>
+             targets.map((target) => ({ bridge, target, key: `${bridge.id}::${target.tabId}` }))) };
+}
+```
+
+## H.5 失败矩阵（桌面版补充）
+
+| 情况 | 现象 | 处理 |
+|---|---|---|
+| 桌面版没装插件 | `/ping` 404（或 SPA HTML）、`/targets` 连不上 | 视为"DSH 不在场"：静默回退终端，面板空态"只发到终端" |
+| 装了但页面停在 Hero/未选会话 | `writable:false` | 面板标灰，`/push` → `not-writable`，提示"该页面当前没有输入框" |
+| 桌面版重启（端口变了） | 旧实例文件探测失败 | 扩展自动剔除；新实例文件出现后面板自动更新（3s 轮询） |
+| 桌面版 + `dsh web` 并存 | 两个实例 | 两个实例文件；面板按实例分组，目标按 `instanceId` 路由 |
+| 桌面版最小化到托盘 | 写入成功但用户看不见 | 状态栏提示 + 窗口标题 `●` 闪 6 秒 |
+| `dshFocus` 打开、桌面版未运行 | `dsh://open` 会启动应用 | 只在**投递成功之后**触发；文档写明"会启动桌面版" |
+| `dsh://open` 被系统拦（未注册/企业策略） | `openExternal` 返回 false | 回退 `start/open` 命令；再失败只提示，不影响投递结果 |
+| tabId 被路由到错误实例 | `/push` → `wrong-instance` | 扩展提示"目标页面已断开"，重新列目标 |
+| 实例文件残留（崩溃） | 探测失败/pid 已退 | 跳过；超过 1 天的文件可清理 |
+| 多 VS Code 窗口 | 目标状态按工作区存 | 不变（见附录 A.5 第 6 条） |
+
+## H.6 测试与验收
+
+**离线（不需要装进任何 profile，`pnpm check`）**
+
+- host 套件新增：`/ping` identity 字段；实例文件与 legacy 文件同时存在；`DSH_ADD_TO_TERMINAL_BRIDGE_FILE` 指向临时目录时实例文件落在同目录 `instances/`；dispose 只删自己的文件；`instanceId` 不匹配 → `wrong-instance`；两个实例（两个 server）互不覆盖、`/targets` 各自独立。
+- client 套件新增：`location.protocol='dsh-app:'` → `present.edition='desktop'`；`http:` → `'web'`。
+
+**真机（桌面版端到端）**
+
+1. 桌面版启用插件（或 file-path row）→ 重启桌面版 → 打开一个会话。
+2. 读 `%TEMP%\dsh-add-to-terminal\instances\*.json`，确认 `edition: "desktop"`、`port` 与 GUI 一致。
+3. `curl -H "x-dsh-bridge-token: <token>" http://127.0.0.1:<port>/dsh-add-to-terminal/targets` → 至少一条 `stage: "seated"`、`writable: true`、`edition: "desktop"`。
+4. VS Code 面板出现"桌面 · 工作区 · 标题"；`Ctrl+Alt+T` → 桌面版输入框出现引用，光标可在其后继续输入。
+5. 同时启动 `dsh web`（第二个 profile）→ 面板出现两个实例分组，分别投递互不串台。
+6. 断开/回退：关掉桌面版 → 面板变"只发到终端"，`Ctrl+Alt+T` 静默进终端。
+7. 焦点：开启 `dshFocus` → 投递后桌面版窗口到前台；`dshFocus` 关闭时不打扰。
+
+## H.7 风险与待实测项
+
+1. **SSE through `protocol.handle`**：HMR 已经每天在跑（强证据），但桥接流是长连接且 25s 心跳，建议装好后**挂 10 分钟**确认不被中断；若中断，页面半可退化为 `fetch + ReadableStream` 读取（`client-hmr` 的 `readPageTransportEvents` 就是现成写法），协议不变。
+2. **`dsh-app://app` 是内部约定**：如果未来桌面版把窗口改成 `http://127.0.0.1:<port>` 或换 scheme，`EDITION` 判定要跟着改；用 `window.dshDesktop` 做次判据可以兼容 `http` 形态。插件 UI 文案不要依赖 scheme。
+3. **桌面版自动更新**会换运行时版本但保留 profile；若 web-app 组合方式变化，`/ping` + 相对路径仍应成立，`stage` 字段能第一时间暴露问题。
+4. **安全面**：页面路由不校验 DSH cookie（现状如此，转发的请求恰好带 cookie 但插件不验证），同用户的本机进程理论上可以冒充页面收推送。token 只保护扩展端点。这与 Web 版一致，不因桌面版新增；如果要收紧，可在 `present`/`ack`/`stream` 上要求一次性 `pageNonce`（页面启动时向宿主 `/hello` 换取），但会引入额外往返，暂不做。
+5. **`dsh://open` 会启动应用**：只在用户显式开启焦点或点击空态按钮时调用，避免"按一次快捷键多一个进程"的惊吓。
+6. 随机端口 + loopback 绑定不变；远程/DevContainer 场景仍是已知限制（附录 §7 第 7 条）。
+
+## H.8 可向上游提议（可选，不是本方案的前提）
+
+- **`dsh://compose`**（桌面版原生把文本送进当前 composer）：需要桌面版定义协议 → 主进程 → 渲染进程的投递通道，且要解决 payload 长度/隐私（URL 会进历史/日志）与会话定位。做了可以省掉宿主插件，但短期不现实。
+- **`dsh desktop compose --file <path>`**（CLI 读文件，无长度限制）：同样是桌面版侧的新能力。
+- 目前"桌面版 = 同一套 Web 栈"的事实意味着：**插件方案的寿命与 Web 版一致**，上游不做也不影响可用性。
+
+## H.9 里程碑
+
+| 阶段 | 内容 | 验收 | 状态 |
+|---|---|---|---|
+| M1 | 只做"装对地方"：`desktop` profile 启用本插件（README + 安装说明） | 单实例下，桌面版输入框能收到引用；不改代码 | 文档/说明已就绪；**真机待验证**（H.10） |
+| M2 | 发现层多实例 + `edition`/`instanceId` 字段 + 面板徽标（插件 0.3.0 / 扩展 0.6.0） | 桌面版 + `dsh web` 并存，两个面板项分别投递；离线套件 +8 | ✅ 已实现（H.11） |
+| M3 | 桌面焦点 `dsh://open` + 空态"打开 DSH 桌面版" + 文档/CHANGELOG | 开启 `dshFocus` 时投递后窗口到前台；关闭时无副作用 | ✅ 已实现（H.11）；Windows 聚焦行为待真机确认 |
+| M4（可选） | 上游 compose 深链 / CLI；或反向能力（DSH 里点路径 → `vscode://file/…:42`） | — | 未开始 |
+
+## H.10 现在就能做的 15 分钟验证（不改代码）
+
+为了在写 M2 之前先确认 H.0 的第 3、5 条在**真实桌面版**里成立：
+
+```yaml
+# %DSH_HOME%\profiles\desktop\cordis.patch.yml 末尾追加（附录 G 的写法）
+- insert:
+    - id: dsh-add-to-terminal
+      name: 'D:/code/add-to-terminal/packages/dsh-add-to-terminal/lib/host.js'
+      inject: ['webServer']
+```
+
+1. 重启桌面版（页面半必须重启才拿到新产物），打开一个会话。
+2. `Get-ChildItem "$env:TEMP\dsh-add-to-terminal"` → 应出现 `bridge.json`。
+3. `curl -H "x-dsh-bridge-token: <token>" http://127.0.0.1:<port>/dsh-add-to-terminal/targets` → 应看到 `stage: "seated"`、`writable: true` 的页面（说明 SSE 经 `dsh-app` 转发成功、composer 绑定成功）。
+4. VS Code 里按一次 `Ctrl+Alt+T`，确认桌面版输入框出现 `` @… `` 引用。
+
+如果第 3 步 `stage` 停在 `loaded`/`slot-registered`，按附录 G 的顺序排查（产物新旧、`/ping` 是否 404、页面是否真的重启过）；如果 `targets` 为空但 `/ping` 正常，说明 SSE 没有连上，直接进入 H.7 第 1 条的退化方案。
+
+## H.11 实现状态（2026-11-02，插件 0.3.0 / 扩展 0.6.0）
+
+M2 + M3 的代码已按 H.3 落地，`pnpm check` 全绿（宿主 32/32 + 页面 31/31）。
+
+| 部件 | 状态 | 实现要点 |
+|---|---|---|
+| 发现层 | ✅ | 每实例 `instances/<instanceId>.json` + legacy `bridge.json`；`tmp+rename` 原子写；30 s 自愈刷新 `updatedAt`；dispose 只删自己的；启动时清理"pid 已退出且超过 7 天"的残留 |
+| edition / profile | ✅ | 宿主入口是 `dsh-desktop-host/lib/index.js`（或宿主进程带 IPC）⇒ `desktop`，否则 `web`；`DSH_ADD_TO_TERMINAL_EDITION` 或插件 `config.edition` 可覆盖；profile 取 cwd 的 `profiles/<name>` |
+| `/ping` | ✅ | `schema/instanceId/edition/profile/pid/pluginVersion`（公开，供扩展打标签与页面探测） |
+| `/targets` | ✅ | 回带 `bridge` 身份；每个 target 带 `edition` |
+| `/push` | ✅ | 可选 `instanceId`，不符回 `wrong-instance`，不会误写别的 DSH |
+| 页面半 | ✅ | `location.protocol === 'dsh-app:'` ⇒ `edition: 'desktop'`，写入/重连/队列逻辑未改；`CLIENT_VERSION` = `ts-0.3.0` |
+| 扩展发现 | ✅ | 扫 `instances` + legacy，并发 `/ping` 探测（700 ms），pid 预过滤，按 `instanceId` 去重；`dshUrl`/`dshToken` 仍可固定单实例 |
+| 扩展路由 | ✅ | `TargetRef { bridge, target }`；记住目标改为 `{bridgeId, tabId}`（旧 `dshTargetTabId` 自动迁移并清除）；`/push`、`/context` 按目标实例走 |
+| 焦点 | ✅ | `dshFocus` 开启时：桌面版 `dsh://open`（`openExternal`，失败回退 `cmd start`/`open`/`xdg-open`），网页版裸地址；新增命令 `Add to Terminal: 打开/聚焦 DSH 桌面版` |
+| 面板 | ✅ | 行首 `桌面`/`网页` 徽标（任一桌面实例或多实例时）、桌面图标、状态栏 `$(plug) DSH 桌面: …`、Quick Pick 带实例、空态「DSH 桌面版 · 没有输入框」点击聚焦 |
+
+与 H.3 的差异（实现时的取舍）：
+
+1. **面板没有按实例分组**：保持 `getChildren()` 的节点形状稳定（`{kind:'target', ref}`），多实例用行首徽标区分；分组留作后续增强。
+2. **edition 判定没用 `ELECTRON_RUN_AS_NODE`**：一切被 Electron 以 Node 模式拉起的子进程都会继承它（本机的 agent shell 就是例子），只用它会把 `dsh web` 误判成桌面版。改用宿主入口路径 + IPC 连接，二者都是桌面版独有的。
+3. **`configured` 实例不带 `instanceId`**：手填 `dshUrl` 时不知道真实实例 id，宿主会把它当成"未指定"；此时仍按 tabId 路由，edition 显示为未知。
+4. **记住目标的格式变了**：从裸 tabId 变成 `{bridgeId, tabId}`，读时自动迁移旧 key；桌面版重启后两者都会失效，按既有规则回落到自动选择。
+
+离线覆盖（`pnpm check`）：
+
+- 宿主 32 项：新增 `/ping` 身份、实例文件与 legacy 一致、`wrong-instance`、双实例并存且不抢占 legacy、dispose 只删自己的文件；
+- 页面 31 项：新增 `http(s)` ⇒ `web`、`dsh-app:` ⇒ `desktop`（同一份产物，两个实例分别加载）；
+- 扩展 sink 12 项（`packages/vscode-add-to-terminal/test/sink.cjs`）：两个假宿主（desktop/web）+ 真实发现文件，覆盖"死实例被剔除 / legacy 去重 / 目标合并带 edition / 按宿主路由 / 记住 `{bridgeId, tabId}` / 陈旧目标不串台 / 宿主消失 / `dsh://open` 与裸地址焦点 / 只有 legacy 文件 / 旧目标迁移"。
+
+尚未验证（需要真机，步骤见 H.10）：
+
+- 桌面版里 **SSE 经 `dsh-app://app` 转发的长连接稳定性**（HMR 在同一路径上天天跑，是强证据，但仍建议挂 10 分钟）；
+- 在 `desktop` profile 里实际启用插件后的端到端投递；
+- Windows 上 `dsh://open` 的实际聚焦行为（协议已注册；运行中走 `second-instance`）。
 

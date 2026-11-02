@@ -65,6 +65,9 @@ Object.defineProperty(global, 'navigator', {
     writable: true,
 });
 
+// DSH Web pages are http(s); the desktop check below swaps this to dsh-app:.
+global.location = { protocol: 'http:' };
+
 /** Whether /ping answers like the bridge (true) or like the SPA fallback (false). */
 let pingOk = true;
 
@@ -195,6 +198,7 @@ async function main() {
     await tick();
     const unboundPresent = lastFetch('/present');
     check('client: reports not writable while no composer is mounted', unboundPresent?.writable === false, unboundPresent);
+    check('client: reports the web edition for an http(s) page', unboundPresent?.edition === 'web', unboundPresent?.edition);
     check('client: label falls back to the page title without a session', unboundPresent?.label === 'My Session', unboundPresent?.label);
 
     // An item arriving with no composer must be queued, not acked.
@@ -321,6 +325,31 @@ async function main() {
     pingOk = true;
     const connected = await waitUntil(() => FakeEventSource.instances.length > instancesBefore, 6000);
     check('client: the next probe connects once the bridge answers again', connected === true, { after: FakeEventSource.instances.length });
+
+    // ---------------------------------------------- desktop edition --------
+    // DSH Desktop serves its window from the privileged dsh-app://app origin;
+    // the same bundle must report that surface so the extension can label the
+    // page and focus the desktop window instead of a browser tab.
+    const beforeDesktop = FakeEventSource.instances.length;
+    global.location.protocol = 'dsh-app:';
+    const desktopModule = loadInstance();
+    desktopModule.apply({ slots: { inject: () => () => {}, register: () => () => {} } });
+    await settle(8);
+    const desktopStream = FakeEventSource.instances[beforeDesktop];
+    check('client: a dsh-app page opens its stream like any other page', desktopStream !== undefined, FakeEventSource.instances.length);
+    if (desktopStream !== undefined) {
+        const from = fetchCalls.length;
+        desktopStream.emit('hello');
+        await tick();
+        const desktopPresents = fetchCalls.slice(from).filter((call) => call.url.endsWith('/present'));
+        check(
+            'client: reports the desktop edition on dsh-app://app',
+            desktopPresents.some((call) => call.body?.edition === 'desktop'),
+            desktopPresents
+        );
+    } else {
+        check('client: reports the desktop edition on dsh-app://app', false, 'no stream');
+    }
 
     const failed = checks.filter((entry) => entry.ok !== true);
     console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);
