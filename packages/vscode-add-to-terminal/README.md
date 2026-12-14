@@ -30,14 +30,16 @@
 
 - 扩展在操作系统临时目录的实例发现文件中找到运行中的 DSH 宿主；同时运行时优先 DSH Desktop。
 - Host 自动选择**当前可写且最近聚焦的页面**。DSH Desktop 中选择哪个会话，就写入哪个会话的输入框，不需要在 VS Code 里再选页面。
-- 状态栏显示当前会进入的 DSH 会话标签，例如 `🔌 DSH 桌面版: docs.10coding-demos · 线性代数讲义`；点击状态栏可立即刷新状态。
-- 不再提供「DSH 页面」树视图、页面 Quick Pick、目标记忆和「断开 DSH」按钮。想强制只发终端，请设置 `addToTerminal.destination` 为 `terminal`。
+- 状态栏显示连接状态和当前会进入的 DSH 会话，例如 `🔌 DSH 桌面版 已连接 · docs.10coding-demos · 线性代数讲义`。
+- 状态栏项同时是全局 DSH 投递开关：点击关闭后显示 `DSH 已关闭 · 仅终端`，之后引用只发终端，并且停止探测 DSH；再次点击恢复正常投递。开关使用全局状态保存，不是按工作区保存。
+- 关闭投递不会退出 DSH，也不会关闭 DSH 页面；它只影响 VS Code 扩展是否向 DSH 投递。手动关闭优先于 `destination` 和 `fallbackToTerminal`：`destination=both` 也只会发终端，`fallbackToTerminal=false` 也直接走终端。
+- 不再提供「DSH 页面」树视图、页面 Quick Pick 和目标记忆。`destination=terminal` 时状态栏显示 `终端模式`，此时页面开关不可用；如需 DSH，把 destination 改为 `dsh` 或 `both`。
 - `addToTerminal.dshFocus` 默认关闭；打开后，桌面版通过 `dsh://open` 聚焦窗口，网页版打开裸地址。收到内容时页面标签/窗口标题会闪 `●` 6 秒。
 - 相对路径只在文件确实位于当前 DSH 会话工作目录下时使用；否则自动使用绝对路径。
 
 前置条件：
 
-- VS Code 扩展 **0.7.0+**
+- VS Code 扩展 **0.8.0+**
 - DSH 插件 **dsh-add-to-terminal 0.4.0+**，DSH 版本需满足 `^0.3.0-rc.2`
 - 旧版插件 0.3.x / 扩展 0.6.x 与当前协议不互通，需要一起升级
 
@@ -62,7 +64,8 @@
 | `Add to Terminal: File Reference` | 编辑器 `Ctrl+Alt+T` / 右键菜单 |
 | `Add to Terminal: File Path` | 资源管理器右键菜单 |
 | `Add to Terminal: Diagnostic` | 诊断灯泡菜单 |
-| `Add to Terminal: 刷新 DSH 状态` | 状态栏点击 / 命令面板 |
+| `Add to Terminal: 切换 DSH 投递` | 状态栏点击 / 命令面板 |
+| `Add to Terminal: 刷新 DSH 状态` | 命令面板（状态栏开启时也会每 5 秒自动刷新） |
 | `Add to Terminal: 打开/聚焦 DSH 桌面版` | 命令面板 |
 
 ## 安装
@@ -84,12 +87,12 @@ src/
     terminal/                  TerminalSink
     dsh/                       发现、HTTP、状态、聚焦、DshSink
   views/                       状态栏
-  config/                      设置读取
+  config/                      设置读取与全局 DSH 投递开关
 ```
 
 - `reference`、`delivery`、`render` 不依赖 VS Code，可独立测试。
 - 只有 `extension.ts` 创建对象和注册资源，所有资源由 `ExtensionContext.subscriptions` 管理。
-- 目标是否在线、是否可写、会话 cwd 都由 DSH Host 回答；扩展只保存用户意图。
+- 目标是否在线、是否可写、会话 cwd 都由 DSH Host 回答；扩展只保存用户意图和全局投递开关。
 - 扩展不保存「当前页面」状态，因此切换 DSH 会话后无需额外的连接操作。
 
 ## 开发

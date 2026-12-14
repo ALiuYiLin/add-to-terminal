@@ -2,7 +2,7 @@
   "name": "add-to-terminal",
   "displayName": "Add to Terminal",
   "description": "One-click send file references, line ranges, and diagnostics to the terminal or the DSH composer draft of the currently selected session",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "publisher": "EeLynn",
   "license": "MIT",
   "repository": {
@@ -36,7 +36,8 @@
     "onCommand:addToTerminal.addFileReference",
     "onCommand:addToTerminal.sendDiagnostic",
     "onCommand:addToTerminal.openDsh",
-    "onCommand:addToTerminal.refreshDshStatus"
+    "onCommand:addToTerminal.refreshDshStatus",
+    "onCommand:addToTerminal.toggleDsh"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -56,6 +57,10 @@
       {
         "command": "addToTerminal.refreshDshStatus",
         "title": "Add to Terminal: 刷新 DSH 状态"
+      },
+      {
+        "command": "addToTerminal.toggleDsh",
+        "title": "Add to Terminal: 切换 DSH 投递"
       },
       {
         "command": "addToTerminal.openDsh",

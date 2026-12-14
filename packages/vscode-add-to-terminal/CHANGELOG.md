@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0 — Global DSH delivery switch
+
+- **Status bar control**: the DSH status item now shows connection state (`已连接`, `无页面`, `无输入框`, `未连接`, `连接异常`) and acts as a one-click global pause/resume switch. Pausing stops all DSH polling and forces terminal delivery immediately; it does not shut down DSH or modify `destination`.
+- **Global persistence**: the switch is stored in VS Code `globalState` under a new key; the old workspace-level disconnected flag is not read. Rapid toggles are serialized, persistence failures roll back in memory, and failed saves are reported.
+- **Interaction rules**: a manual pause wins over `destination=both` and `fallbackToTerminal=false`; `destination=terminal` shows terminal mode and disables the toggle. Stale status responses that arrive after pausing are discarded.
+- **Commands**: added `Add to Terminal: 切换 DSH 投递`; `刷新 DSH 状态` remains for an explicit refresh, while polling runs automatically only when DSH delivery is active.
+- **Tests**: offline suite now has 71 checks, including global preference persistence/rollback, pause precedence, status item state mapping, polling lifecycle and stale-response handling.
+
 ## 0.7.0 — Automatic DSH session target
 
 - **Refactored architecture**: `extension.ts` is now a composition root; capture, rendering, delivery policy, settings, logging, DSH transport and status UI are separate modules. The extension is bundled with esbuild; `vscode` stays external.

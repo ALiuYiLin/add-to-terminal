@@ -4,4 +4,5 @@ export const COMMAND_IDS = {
     sendDiagnostic: 'addToTerminal.sendDiagnostic',
     openDsh: 'addToTerminal.openDsh',
     refreshDshStatus: 'addToTerminal.refreshDshStatus',
+    toggleDsh: 'addToTerminal.toggleDsh',
 } as const;

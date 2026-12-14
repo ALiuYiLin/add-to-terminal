@@ -1,4 +1,5 @@
 import type { DshDeliveryPort, SinkResult, TextSink } from '../ports/delivery';
+import type { DshDeliveryPreferencePort } from '../ports/preference';
 import type { ExtensionSettingsPort } from '../ports/settings';
 import type { ReferenceItem } from '../references/model';
 import { renderDsh, renderTerminal } from '../references/render';
@@ -14,6 +15,7 @@ export class DeliveryOrchestrator {
         private readonly settings: Pick<ExtensionSettingsPort, 'getDestination' | 'getFallbackToTerminal' | 'getPathFormat' | 'getDshPathStyle'>,
         private readonly terminalSink: TextSink,
         private readonly dshSink: DshDeliveryPort,
+        private readonly dshPreference: Pick<DshDeliveryPreferencePort, 'isPaused'>,
     ) {}
 
     async deliver(items: readonly ReferenceItem[]): Promise<DeliveryReport> {
@@ -30,7 +32,9 @@ export class DeliveryOrchestrator {
             report.notices.push(notice);
         };
 
-        const destination = this.settings.getDestination();
+        // A manual pause wins over the configured destination and over the
+        // fallback setting: choosing this switch means "terminal, now".
+        const destination = this.dshPreference.isPaused() ? 'terminal' : this.settings.getDestination();
         if (destination === 'terminal') {
             await sendTerminal();
             return report;

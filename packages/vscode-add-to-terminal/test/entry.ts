@@ -6,5 +6,7 @@
 export { DshBridgeDirectory, instancesDirectory, readDiscoveryRecords } from '../src/adapters/dsh/discovery';
 export { DshSink, editionText } from '../src/adapters/dsh/sink';
 export { TerminalSink } from '../src/adapters/terminal/terminalSink';
+export { DshDeliveryPreference } from '../src/config/dshDeliveryPreference';
 export { DeliveryOrchestrator } from '../src/delivery/orchestrator';
 export { renderDsh, renderTerminal } from '../src/references/render';
+export { DshStatusBar } from '../src/views/statusBar';

@@ -24,6 +24,7 @@ VS Code extension
 
 - The VS Code extension discovers running DSH instances from per-instance files under `<os.tmpdir()>/dsh-add-to-terminal/instances/`. DSH Desktop is preferred when more than one instance is live; `addToTerminal.dshUrl` / `addToTerminal.dshToken` can pin one explicitly.
 - There is **no page list, page picker, or remembered page**. The Host chooses the active writable page and the extension delivers automatically. In DSH Desktop the selected session's composer is the target; switching sessions switches the target without any extra UI.
+- The status bar item shows whether the bridge is reachable and which DSH session would receive the next reference. Clicking it toggles a **global DSH delivery switch**: when off, the extension stops probing DSH and sends references to the terminal. The switch is stored in VS Code `globalState` (not per workspace), and it never shuts down DSH itself.
 - Extension-facing routes are explicitly declared `auth: 'anonymous'` at the DSH layer because they own a plugin capability token instead. Page-facing routes use DSH's normal required authentication and same-origin checks.
 - Discovery records use schema 3 and protocol version 1. Legacy `bridge.json` files are no longer written or read.
 - Delivery is idempotent by nonce, there is no implicit page-side write queue, and an uncertain write never silently fans out to the terminal.
@@ -37,11 +38,11 @@ The protocol is documented in [`packages/protocol/README.md`](packages/protocol/
 
 | Component | Version | Notes |
 |---|---|---|
-| VS Code extension | 0.7.0 | Uses protocol v1 and the `/v1` bridge API |
+| VS Code extension | 0.8.0 | Uses protocol v1, the `/v1` bridge API, and adds the global DSH delivery switch |
 | DSH plugin | 0.4.0 | Requires DSH `^0.3.0-rc.2` |
 | Wire protocol | 1 | Breaking changes bump the protocol major and the route prefix |
 
-The extension 0.7.x and plugin 0.4.x are a matched pair. An extension from the 0.6 line or a plugin from the 0.3 line will not discover or talk to the refactored counterpart. Update both and restart DSH (or reload the DSH page) after installing.
+The extension 0.7.0+ and plugin 0.4.x speak protocol v1; 0.8.0 adds the global DSH delivery switch. An extension from the 0.6 line or a plugin from the 0.3 line will not discover or talk to the refactored counterpart. Update both and restart DSH (or reload the DSH page) after installing.
 
 ## Quick start (contributors)
 
@@ -56,7 +57,7 @@ The DSH plugin build type-checks with `tsc` and bundles with esbuild; the genera
 
 ## Installing (users)
 
-1. **VS Code extension** — install Add to Terminal 0.7.0+ from the Marketplace or a `.vsix`.
+1. **VS Code extension** — install Add to Terminal 0.8.0+ from the Marketplace or a `.vsix`.
 2. **DSH plugin** — install `dsh-add-to-terminal` 0.4.0+ into the profile you actually use:
 
 | You run | Profile | How |

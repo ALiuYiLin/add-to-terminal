@@ -20,8 +20,10 @@ function check(name, condition, detail) {
 const opened = [];
 let activeTerminal;
 const createdTerminals = [];
+const createdStatusBarItems = [];
 const vscodeStub = {
     Uri: { parse: (value) => ({ toString: () => value, fsPath: value }) },
+    StatusBarAlignment: { Left: 1, Right: 2 },
     env: {
         openExternal: async (uri) => {
             opened.push(uri.toString());
@@ -46,9 +48,23 @@ const vscodeStub = {
             createdTerminals.push(terminal);
             return terminal;
         },
+        createStatusBarItem: () => {
+            const item = {
+                text: '',
+                tooltip: undefined,
+                command: undefined,
+                shown: false,
+                disposed: false,
+                show() { this.shown = true; },
+                dispose() { this.disposed = true; },
+            };
+            createdStatusBarItems.push(item);
+            return item;
+        },
     },
     workspace: {
         getConfiguration: () => ({ get: () => undefined }),
+        onDidChangeConfiguration: () => ({ dispose: () => undefined }),
     },
 };
 const originalLoad = Module._load;
@@ -75,6 +91,19 @@ function makeSettings(overrides = {}) {
         getDshUrl: () => '',
         getDshToken: () => '',
         ...overrides,
+    };
+}
+
+function makeMemento(initial = {}) {
+    const values = new Map(Object.entries(initial));
+    return {
+        values,
+        store: {
+            get: (key, defaultValue) => (values.has(key) ? values.get(key) : defaultValue),
+            update: async (key, value) => {
+                values.set(key, value);
+            },
+        },
     };
 }
 
@@ -343,7 +372,8 @@ async function testOrchestrator() {
             getDestination: () => options.destination ?? 'dsh',
             getFallbackToTerminal: () => options.fallback ?? true,
         });
-        const orchestrator = new api.DeliveryOrchestrator(settings, terminal, dsh);
+        const preference = { isPaused: () => options.paused === true };
+        const orchestrator = new api.DeliveryOrchestrator(settings, terminal, dsh, preference);
         const report = await orchestrator.deliver([item]);
         return { report, terminalCalls, dshCalls };
     }
@@ -390,6 +420,21 @@ async function testOrchestrator() {
     result = await run({ destination: 'both', dshResult: { ok: false, detail: 'bridge 401' } });
     check('delivery: both reports DSH failure and still writes terminal', result.terminalCalls.length === 1
         && result.report.notices.some((notice) => notice.level === 'warning' && notice.message.includes('已同时发往终端')), result.report.notices);
+
+    result = await run({ destination: 'dsh', paused: true });
+    check('delivery: a global pause forces terminal delivery and skips DSH', result.terminalCalls.length === 1
+        && result.dshCalls.length === 0
+        && result.report.dshDelivered === false
+        && result.report.notices.length === 0, result);
+
+    result = await run({ destination: 'both', paused: true });
+    check('delivery: a global pause wins over destination=both', result.terminalCalls.length === 1
+        && result.dshCalls.length === 0, result);
+
+    result = await run({ destination: 'dsh', fallback: false, paused: true });
+    check('delivery: a global pause ignores fallbackToTerminal=false', result.terminalCalls.length === 1
+        && result.dshCalls.length === 0
+        && result.report.notices.length === 0, result);
 }
 
 // ------------------------------------------------------ terminal adapter ---
@@ -410,6 +455,183 @@ async function testTerminalSink() {
         && terminal.sent[0].execute === false, { result, terminal });
     sink.dispose();
     vscodeStub.window.activeTerminal = undefined;
+}
+
+// -------------------------------------------------------------- preference --
+async function testPreference() {
+    const memento = makeMemento();
+    const preference = new api.DshDeliveryPreference(memento.store);
+    check('preference: defaults to DSH enabled', preference.isPaused() === false, preference.isPaused());
+
+    const events = [];
+    const stopListening = preference.onDidChange((paused) => events.push(paused));
+    await preference.setPaused(true);
+    check('preference: pause is stored in the global state', preference.isPaused() === true
+        && memento.values.get('addToTerminal.dshPaused') === true
+        && events.join(',') === 'true', { values: [...memento.values.entries()], events });
+    check('preference: the legacy disconnect key is not written', memento.values.has('addToTerminal.dshDisconnected') === false, [...memento.values.entries()]);
+
+    const reloaded = new api.DshDeliveryPreference(memento.store);
+    check('preference: a new extension instance reads the persisted global value', reloaded.isPaused() === true, reloaded.isPaused());
+
+    await preference.setPaused(true);
+    check('preference: setting the same value is a no-op', events.length === 1, events);
+
+    await preference.toggle();
+    check('preference: toggle resumes and clears the global flag', preference.isPaused() === false
+        && memento.values.get('addToTerminal.dshPaused') === false
+        && events.join(',') === 'true,false', events);
+
+    stopListening();
+    await preference.setPaused(true);
+    check('preference: unsubscribing stops change notifications', events.length === 2, events);
+    preference.dispose();
+    reloaded.dispose();
+
+    const failingMemento = makeMemento();
+    const failingPreference = new api.DshDeliveryPreference({
+        get: failingMemento.store.get,
+        update: async () => {
+            throw new Error('disk full');
+        },
+    });
+    const failingEvents = [];
+    failingPreference.onDidChange((paused) => failingEvents.push(paused));
+    let rejected = false;
+    try {
+        await failingPreference.setPaused(true);
+    } catch (error) {
+        rejected = /disk full/u.test(error.message);
+    }
+    check('preference: a failed persistence rolls back immediately', rejected === true
+        && failingPreference.isPaused() === false
+        && failingEvents.join(',') === 'true,false', { rejected, failingEvents });
+    failingPreference.dispose();
+}
+
+// ------------------------------------------------------------- status bar --
+async function testStatusBar() {
+    const originalSetInterval = global.setInterval;
+    const originalClearInterval = global.clearInterval;
+    const intervalHandles = [];
+    let clearedIntervals = 0;
+    global.setInterval = (callback) => {
+        const handle = { callback, cleared: false };
+        intervalHandles.push(handle);
+        return handle;
+    };
+    global.clearInterval = (handle) => {
+        if (handle !== undefined && handle !== null && handle.cleared !== true) {
+            handle.cleared = true;
+            clearedIntervals += 1;
+        }
+    };
+
+    try {
+        const memento = makeMemento();
+        const preference = new api.DshDeliveryPreference(memento.store);
+        let result = { kind: 'ready', edition: 'desktop', target: { label: 'docs · session' } };
+        let calls = 0;
+        const provider = {
+            status: async () => {
+                calls += 1;
+                return result;
+            },
+        };
+        const bar = new api.DshStatusBar(makeSettings(), preference, provider);
+        const item = createdStatusBarItems[createdStatusBarItems.length - 1];
+        const intervalsBefore = intervalHandles.length;
+        bar.start();
+        await sleep(0);
+
+        check('statusbar: connected state shows the session and is click-to-pause', item.text === '$(plug) DSH 桌面版 已连接 · docs · session'
+            && item.command === 'addToTerminal.toggleDsh'
+            && item.shown === true, { text: item.text, command: item.command, shown: item.shown });
+        check('statusbar: enabled state schedules one polling interval', intervalHandles.length === intervalsBefore + 1, intervalHandles.length - intervalsBefore);
+        const timer = intervalHandles[intervalHandles.length - 1];
+
+        result = { kind: 'no-target', edition: 'desktop', pageCount: 1 };
+        await bar.refresh();
+        await sleep(0);
+        check('statusbar: a reachable bridge without an input is not shown as disconnected', item.text === '$(warning) DSH 已连接 · 无输入框', item.text);
+
+        result = { kind: 'problem', edition: 'desktop', detail: 'HTTP 401' };
+        await bar.refresh();
+        await sleep(0);
+        check('statusbar: auth/protocol failure is shown as a connection problem', item.text === '$(warning) DSH 连接异常'
+            && String(item.tooltip).includes('HTTP 401'), item);
+
+        result = { kind: 'unavailable', detail: '未发现 DSH' };
+        await bar.refresh();
+        await sleep(0);
+        check('statusbar: a missing bridge is shown as not connected', item.text === '$(debug-disconnect) DSH 未连接', item.text);
+        result = { kind: 'ready', edition: 'desktop', target: { label: 'docs · session' } };
+
+        const callsBeforeTimer = calls;
+        await timer.callback();
+        await sleep(0);
+        check('statusbar: the polling interval refreshes DSH state', calls === callsBeforeTimer + 1, { before: callsBeforeTimer, after: calls });
+
+        await preference.toggle();
+        await sleep(0);
+        check('statusbar: pausing stops polling and shows terminal-only', item.text === '$(debug-disconnect) DSH 已关闭 · 仅终端'
+            && timer.cleared === true, { text: item.text, cleared: timer.cleared });
+        const callsAtPause = calls;
+        await timer.callback();
+        await sleep(0);
+        check('statusbar: a stale poll does not touch DSH while paused', calls === callsAtPause, { callsAtPause, calls });
+
+        await preference.toggle();
+        await sleep(0);
+        check('statusbar: resuming restarts polling and shows the session again', item.text.includes('已连接')
+            && item.command === 'addToTerminal.toggleDsh', item.text);
+        check('statusbar: resuming creates a new polling interval', intervalHandles.length === intervalsBefore + 2, intervalHandles.length - intervalsBefore);
+
+        const intervalsAtTerminal = intervalHandles.length;
+        const callsAtTerminal = calls;
+        const terminalPreference = new api.DshDeliveryPreference(makeMemento().store);
+        const terminalBar = new api.DshStatusBar(makeSettings({ getDestination: () => 'terminal' }), terminalPreference, provider);
+        const terminalItem = createdStatusBarItems[createdStatusBarItems.length - 1];
+        terminalBar.start();
+        await sleep(0);
+        check('statusbar: destination=terminal shows terminal mode without a toggle', terminalItem.text === '$(terminal) 终端模式'
+            && terminalItem.command === undefined, { text: terminalItem.text, command: terminalItem.command });
+        check('statusbar: destination=terminal does not poll DSH', intervalHandles.length === intervalsAtTerminal
+            && calls === callsAtTerminal, { intervalDelta: intervalHandles.length - intervalsAtTerminal, callsDelta: calls - callsAtTerminal });
+        await terminalPreference.setPaused(true);
+        await sleep(0);
+        check('statusbar: destination=terminal takes precedence over the paused preference', terminalItem.text === '$(terminal) 终端模式'
+            && terminalItem.command === undefined, { text: terminalItem.text, command: terminalItem.command });
+
+        const slowMemento = makeMemento();
+        const slowPreference = new api.DshDeliveryPreference(slowMemento.store);
+        const pending = [];
+        const slowBar = new api.DshStatusBar(makeSettings(), slowPreference, {
+            status: () => new Promise((resolve) => { pending.push(resolve); }),
+        });
+        const slowItem = createdStatusBarItems[createdStatusBarItems.length - 1];
+        slowBar.start();
+        await sleep(0);
+        const pendingCount = pending.length;
+        await slowPreference.toggle();
+        await sleep(0);
+        if (pending[0] !== undefined) pending[0]({ kind: 'ready', edition: 'desktop', target: { label: 'late' } });
+        await sleep(0);
+        check('statusbar: a response that arrives after pausing is ignored', pendingCount >= 1
+            && slowItem.text === '$(debug-disconnect) DSH 已关闭 · 仅终端', { pendingCount, text: slowItem.text });
+
+        slowBar.dispose();
+        slowPreference.dispose();
+        terminalBar.dispose();
+        terminalPreference.dispose();
+        bar.dispose();
+        preference.dispose();
+        check('statusbar: dispose clears every polling interval', intervalHandles.every((handle) => handle.cleared === true)
+            && clearedIntervals === intervalHandles.length, { clearedIntervals, intervals: intervalHandles.length });
+    } finally {
+        global.setInterval = originalSetInterval;
+        global.clearInterval = originalClearInterval;
+    }
 }
 
 async function testDiscovery() {
@@ -589,6 +811,8 @@ async function main() {
     testRender();
     await testOrchestrator();
     await testTerminalSink();
+    await testPreference();
+    await testStatusBar();
     await testDiscovery();
     fs.rmSync(TEMP, { recursive: true, force: true });
 

@@ -2,12 +2,16 @@ import * as vscode from 'vscode';
 import { focusDesktop } from '../adapters/dsh/focus';
 import type { DeliveryReport } from '../delivery/results';
 import type { DeliveryOrchestrator } from '../delivery/orchestrator';
+import type { DshDeliveryPreferencePort } from '../ports/preference';
+import type { ExtensionSettingsPort } from '../ports/settings';
 import { buildDiagnosticItem, buildEditorItems, buildFileItems } from '../references/collect';
 import { COMMAND_IDS } from './ids';
 
 export interface CommandDependencies {
     orchestrator: DeliveryOrchestrator;
     refreshStatus: () => Promise<void>;
+    settings: Pick<ExtensionSettingsPort, 'getDestination'>;
+    preference: Pick<DshDeliveryPreferencePort, 'toggle'>;
 }
 
 function presentReport(report: DeliveryReport): void {
@@ -59,6 +63,20 @@ export function registerCommands(dependencies: CommandDependencies): vscode.Disp
         ),
         vscode.commands.registerCommand(COMMAND_IDS.refreshDshStatus, async () => {
             await dependencies.refreshStatus();
+        }),
+        vscode.commands.registerCommand(COMMAND_IDS.toggleDsh, async () => {
+            if (dependencies.settings.getDestination() === 'terminal') {
+                void vscode.window.showInformationMessage(
+                    '当前 addToTerminal.destination 为 terminal；请先改为 dsh 或 both，再启用 DSH 投递。',
+                );
+                return;
+            }
+            try {
+                await dependencies.preference.toggle();
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                void vscode.window.showErrorMessage(`切换 DSH 投递失败：${message}`);
+            }
         }),
         vscode.commands.registerCommand(COMMAND_IDS.openDsh, async () => {
             const opened = await focusDesktop();
