@@ -69,7 +69,6 @@ Both surfaces use the same bundle. In DSH Desktop, select the session you want; 
 
 ## Development notes
 
-- `docs/DESIGN.md` is the historical design/incident record from earlier versions. The source and package READMEs describe the current architecture.
 - Do not hand-write a `link:` dependency into a DSH profile just to enable the bridge: DSH rejects startup when an explicitly enabled plugin fails to activate. Use the plugin manager or a file-path row in `cordis.patch.yml` for local debugging.
 - The extension and plugin share only `packages/protocol`; neither imports the other's runtime code.
 
