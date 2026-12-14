@@ -3,11 +3,13 @@
   "displayName": "Add to Terminal",
   "description": "One-click send file references, line ranges, and diagnostics to the terminal or the DSH composer draft of the currently selected session",
   "version": "0.8.0",
+  "private": true,
   "publisher": "EeLynn",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ALiuYiLin/add-to-terminal"
+    "url": "https://github.com/ALiuYiLin/add-to-terminal",
+    "directory": "packages/vscode-add-to-terminal"
   },
   "bugs": {
     "url": "https://github.com/ALiuYiLin/add-to-terminal/issues"
@@ -163,8 +165,7 @@
     "check": "node test/bridge.cjs",
     "lint": "eslint src --ext ts",
     "vscode:prepublish": "npm run build",
-    "package": "vsce package",
-    "publish": "vsce publish"
+    "package": "vsce package"
   },
   "devDependencies": {
     "@add-to-terminal/protocol": "workspace:*",
@@ -172,7 +173,7 @@
     "@types/vscode": "^1.85.0",
     "@typescript-eslint/eslint-plugin": "^6.13.0",
     "@typescript-eslint/parser": "^6.13.0",
-    "@vscode/vsce": "^2.22.0",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
     "eslint": "^8.54.0",
     "typescript": "^5.3.2"

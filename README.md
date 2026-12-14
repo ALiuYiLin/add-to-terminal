@@ -34,15 +34,15 @@ The protocol is documented in [`packages/protocol/README.md`](packages/protocol/
 - [`packages/dsh-add-to-terminal/README.md`](packages/dsh-add-to-terminal/README.md)
 - [`packages/vscode-add-to-terminal/README.md`](packages/vscode-add-to-terminal/README.md)
 
-## Versions and compatibility
+## Components and compatibility
 
-| Component | Version | Notes |
+| Component | Published to | Compatibility |
 |---|---|---|
-| VS Code extension | 0.8.0 | Uses protocol v1, the `/v1` bridge API, and adds the global DSH delivery switch |
-| DSH plugin | 0.4.0 | Requires DSH `^0.3.0-rc.2` |
-| Wire protocol | 1 | Breaking changes bump the protocol major and the route prefix |
+| VS Code extension | VS Code Marketplace / VSIX | Protocol v1 |
+| DSH plugin | npm (`dsh-add-to-terminal`) | DSH `^0.3.0-rc.2`, protocol v1 |
+| Wire protocol | bundled in both products | Major 1 |
 
-The extension 0.7.0+ and plugin 0.4.x speak protocol v1; 0.8.0 adds the global DSH delivery switch. An extension from the 0.6 line or a plugin from the 0.3 line will not discover or talk to the refactored counterpart. Update both and restart DSH (or reload the DSH page) after installing.
+The extension and plugin must come from compatible protocol generations (currently v1). A pre-protocol extension from the 0.6 line or plugin from the 0.3 line will not discover or talk to the current counterpart. Update both and restart DSH (or reload the DSH page) after installing.
 
 ## Quick start (contributors)
 
@@ -50,15 +50,16 @@ The extension 0.7.0+ and plugin 0.4.x speak protocol v1; 0.8.0 adds the global D
 pnpm install
 pnpm build          # protocol -> extension -> DSH plugin
 pnpm check          # builds, then runs protocol + extension + plugin offline suites
+pnpm verify         # check + extension lint
 pnpm vsix           # builds and packages the VS Code extension as a .vsix
 ```
 
-The DSH plugin build type-checks with `tsc` and bundles with esbuild; the generated `lib/host.js` and `lib/client.js` are what a DSH profile loads. Changes to the client half need a DSH restart or page reload.
+Development requires **Node.js 22.11+**; CI uses Node.js 24. The DSH plugin build type-checks with `tsc` and bundles with esbuild; the generated `lib/host.js` and `lib/client.js` are what a DSH profile loads. Changes to the client half need a DSH restart or page reload.
 
 ## Installing (users)
 
-1. **VS Code extension** — install Add to Terminal 0.8.0+ from the Marketplace or a `.vsix`.
-2. **DSH plugin** — install `dsh-add-to-terminal` 0.4.0+ into the profile you actually use:
+1. **VS Code extension** — install the latest Add to Terminal from the Marketplace or a `.vsix`.
+2. **DSH plugin** — install the latest `dsh-add-to-terminal` into the profile you actually use:
 
 | You run | Profile | How |
 |---|---|---|
@@ -66,6 +67,14 @@ The DSH plugin build type-checks with `tsc` and bundles with esbuild; the genera
 | DSH Web in a browser | `web` | **Settings → Plugins**, or `dsh plugin --profile web add dsh-add-to-terminal` |
 
 Both surfaces use the same bundle. In DSH Desktop, select the session you want; references go there automatically.
+
+## Releasing
+
+- Pull requests run **CI** (build, tests, lint, VSIX packaging).
+- Versioning and publishing run on `master` through **Changesets** and the **Release** workflow.
+- `dsh-add-to-terminal` publishes to npm with **npm Trusted Publishing (OIDC)**.
+- `add-to-terminal` publishes to the VS Code Marketplace with **VS Code Marketplace Trusted Publishing (OIDC)** via `vsce publish --oidc`.
+- No `NPM_TOKEN` or `VSCE_PAT` secret is used. The one-time npm / Marketplace publisher policies, release flow, and required GitHub settings are documented in [`.changeset/README.md`](.changeset/README.md).
 
 ## Development notes
 

@@ -4,7 +4,7 @@ DSH 侧桥接插件：把 VS Code 的 Add to Terminal 扩展发来的代码引�
 
 DSH Desktop 与 DSH Web 共用同一个 bundle：Host 半边挂在 DSH WebServer 上，Client 半边在页面里通过 `conversation.input.left` 槽位绑定输入框。
 
-> 版本：插件 0.4.0，要求 DSH `^0.3.0-rc.2`。扩展需使用 0.7.0+（协议 v1）；全局 DSH 投递开关需要扩展 0.8.0+。
+> 要求 DSH `^0.3.0-rc.2`。扩展需使用协议 v1（0.7.0+）；全局 DSH 投递开关需要扩展 0.8.0+。当前版本以 `package.json` 和发布记录为准。
 
 ## 工作方式
 
@@ -90,7 +90,7 @@ VS Code 扩展
 
 需要 **两半**都安装：
 
-1. **VS Code 扩展**：Add to Terminal 0.7.0+（建议 0.8.0+，包含全局 DSH 投递开关；Marketplace 或 VSIX）。
+1. **VS Code 扩展**：Add to Terminal 最新版（协议 v1；0.8.0+ 包含全局 DSH 投递开关；Marketplace 或 VSIX）。
 2. **本插件**：装到实际使用的 DSH profile。
 
 | 你在用 | profile | 装法 |
@@ -111,6 +111,8 @@ pnpm --filter dsh-add-to-terminal check
 `pnpm build` 先执行 `tsc --noEmit`，再用 esbuild 生成 `lib/host.js` 与 `lib/client.js`，并把 `__PLUGIN_VERSION__` 注入构建。Host 以 ESM 运行，Client 是浏览器 bundle；协议包在构建期内联，不需要作为 profile 依赖发布。
 
 离线测试使用临时发现目录和一次性 `node:http` 服务器，不访问真实 DSH profile。
+
+发布由根仓库的 Changesets + GitHub Actions Release workflow 完成；npm 发布使用 OIDC Trusted Publishing，详见根目录的 `.changeset/README.md`。
 
 本地调试可在 profile 的 `cordis.patch.yml` 中使用绝对路径行：
 

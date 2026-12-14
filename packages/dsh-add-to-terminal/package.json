@@ -6,11 +6,12 @@
   "author": "EeLynn",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ALiuYiLin/dsh-add-to-terminal"
+    "url": "git+https://github.com/ALiuYiLin/add-to-terminal.git",
+    "directory": "packages/dsh-add-to-terminal"
   },
-  "homepage": "https://github.com/ALiuYiLin/dsh-add-to-terminal#readme",
+  "homepage": "https://github.com/ALiuYiLin/add-to-terminal/tree/master/packages/dsh-add-to-terminal",
   "bugs": {
-    "url": "https://github.com/ALiuYiLin/dsh-add-to-terminal/issues"
+    "url": "https://github.com/ALiuYiLin/add-to-terminal/issues"
   },
   "keywords": [
     "deepseek-harness",
@@ -27,6 +28,9 @@
   },
   "type": "module",
   "main": "./lib/host.js",
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./lib/host.js",
     "./client": "./lib/client.js",

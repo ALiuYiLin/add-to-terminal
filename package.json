@@ -5,15 +5,29 @@
   "description": "Monorepo: the Add to Terminal VS Code extension and its DSH bridge plugin.",
   "license": "MIT",
   "packageManager": "pnpm@11.22.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ALiuYiLin/add-to-terminal"
+  },
+  "homepage": "https://github.com/ALiuYiLin/add-to-terminal#readme",
+  "bugs": {
+    "url": "https://github.com/ALiuYiLin/add-to-terminal/issues"
+  },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.11"
   },
   "scripts": {
     "build": "pnpm --filter @add-to-terminal/protocol build && pnpm --filter add-to-terminal build && pnpm --filter dsh-add-to-terminal build",
     "check": "pnpm build && pnpm --filter @add-to-terminal/protocol check && pnpm --filter add-to-terminal check && pnpm --filter dsh-add-to-terminal check",
+    "lint": "pnpm --filter add-to-terminal lint",
+    "verify": "pnpm check && pnpm lint",
     "compile": "pnpm --filter add-to-terminal build",
     "vsix": "pnpm build && pnpm --filter add-to-terminal package",
-    "publish:dsh": "pnpm build && pnpm --filter dsh-add-to-terminal publish --access public",
-    "publish:vscode": "pnpm build && pnpm --filter add-to-terminal publish"
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release": "changeset publish --tag latest"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^3.2.0"
   }
 }

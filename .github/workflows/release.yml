@@ -1,0 +1,230 @@
+# Release: Changesets + npm Trusted Publishing (OIDC) + VS Code Marketplace
+# Trusted Publishing (OIDC).
+#
+# A push to master picks one mode from the repository state:
+#   1. pending changeset                  -> mode=version, open/update the
+#                                            Version Packages PR
+#   2. no changeset, version unpublished  -> mode=publish, build/test/pack then
+#                                            publish to npm
+#   3. no changeset, version already on npm -> mode=none, npm jobs skip
+#
+# The VS Code extension is a private package for Changesets: it is versioned
+# but not published to npm. The publish-vscode job runs after the Version
+# Packages PR is merged, checks the Marketplace version, and publishes with
+# vsce --oidc when needed.
+#
+# Both trusted-publisher policies (npm and Marketplace) must name this
+# repository and workflow (release.yml); see .changeset/README.md. No
+# NPM_TOKEN or VSCE_PAT secret is used. If a trusted publisher uses an
+# Environment, add `environment: <name>` to the corresponding publish job.
+name: Release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions: {}
+
+# Serialize releases on one branch so two runs cannot bump or publish a version
+# at the same time.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  select-mode:
+    name: Select mode
+    # A manual dispatch from another branch must not publish.
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.select-mode.outputs.mode }}
+      publish-plan-artifact-id: ${{ steps.select-mode.outputs.publish-plan-artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Select mode
+        id: select-mode
+        uses: changesets/action/select-mode@v2
+
+  version:
+    name: Version packages
+    needs: select-mode
+    if: needs.select-mode.outputs.mode == 'version'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Version packages
+        id: version
+        uses: changesets/action/version@v2
+
+  pack:
+    name: Pack packages
+    needs: select-mode
+    if: needs.select-mode.outputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      pack-dir-artifact-id: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and test
+        run: pnpm verify
+
+      - name: Pack
+        id: pack
+        uses: changesets/action/pack@v2
+        with:
+          publish-plan-artifact-id: ${{ needs.select-mode.outputs.publish-plan-artifact-id }}
+
+  publish:
+    name: Publish to npm
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # git tag and GitHub Release
+      id-token: write # npm Trusted Publishing (OIDC)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+          # Trusted Publishing: no registry-url and no NODE_AUTH_TOKEN.
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Publish
+        uses: changesets/action/publish@v2
+        with:
+          pack-dir-artifact-id: ${{ needs.pack.outputs.pack-dir-artifact-id }}
+        env:
+          # Provenance needs the GitHub OIDC provider; a local publish has no
+          # provider and would fail with EUSAGE if the manifest requested it.
+          NPM_CONFIG_PROVENANCE: 'true'
+
+  publish-vscode:
+    name: Publish VS Code extension
+    needs: select-mode
+    # Do not publish while a changeset is waiting for its Version Packages PR.
+    # Once that PR is merged, this job checks the Marketplace version again.
+    if: github.ref == 'refs/heads/master' && needs.select-mode.outputs.mode != 'version'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # VS Code Marketplace Trusted Publishing (OIDC)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Marketplace version
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter add-to-terminal exec vsce show EeLynn.add-to-terminal --json > "$RUNNER_TEMP/marketplace.json"
+          node .github/scripts/vscode-release-version.mjs "$RUNNER_TEMP/marketplace.json" >> "$GITHUB_OUTPUT"
+
+      - name: Verify
+        if: steps.check.outputs.needs_publish == 'true'
+        run: pnpm verify
+
+      - name: Package VSIX
+        if: steps.check.outputs.needs_publish == 'true'
+        run: pnpm --filter add-to-terminal package
+
+      - name: Publish to VS Code Marketplace
+        if: steps.check.outputs.needs_publish == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: pnpm --filter add-to-terminal exec vsce publish --oidc --skip-duplicate --packagePath "add-to-terminal-${VERSION}.vsix"
+
+      - name: Upload VSIX artifact
+        if: steps.check.outputs.needs_publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: add-to-terminal-${{ steps.check.outputs.version }}.vsix
+          path: packages/vscode-add-to-terminal/add-to-terminal-${{ steps.check.outputs.version }}.vsix
+          if-no-files-found: error

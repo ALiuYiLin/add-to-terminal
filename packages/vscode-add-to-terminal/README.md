@@ -39,9 +39,9 @@
 
 前置条件：
 
-- VS Code 扩展 **0.8.0+**
-- DSH 插件 **dsh-add-to-terminal 0.4.0+**，DSH 版本需满足 `^0.3.0-rc.2`
-- 旧版插件 0.3.x / 扩展 0.6.x 与当前协议不互通，需要一起升级
+- VS Code 扩展：本包最新版（当前包包含全局 DSH 投递开关）
+- DSH 插件：`dsh-add-to-terminal` 最新版（协议 v1），DSH 版本需满足 `^0.3.0-rc.2`
+- 协议版本需匹配；旧版插件 0.3.x / 扩展 0.6.x 与当前协议不互通，需要一起升级
 
 `addToTerminal.dshUrl` / `addToTerminal.dshToken` 可以固定一个 DSH 宿主地址和桥接能力令牌；留空则自动发现。
 
@@ -71,7 +71,7 @@
 ## 安装
 
 - Marketplace 搜索 **Add to Terminal**（`EeLynn.add-to-terminal`），或安装 VSIX。
-- 同时安装 DSH 插件 0.4.0+（见 `packages/dsh-add-to-terminal`）。
+- 同时安装 `dsh-add-to-terminal` 最新版（协议 v1；见 `packages/dsh-add-to-terminal`）。
 
 ## 架构
 
@@ -106,6 +106,8 @@ pnpm --filter add-to-terminal package
 ```
 
 `build` 先做 TypeScript 类型检查，再用 esbuild 打包为 `out/extension.js`（CJS，`vscode` 外置）。离线套件使用 `out-test/test-api.js`，不启动 VS Code 进程。
+
+发布由根仓库的 Changesets + GitHub Actions Release workflow 完成（npm / VS Code Marketplace 均使用 OIDC Trusted Publishing，不在本地保存 PAT）。
 
 ## 已知限制
 
