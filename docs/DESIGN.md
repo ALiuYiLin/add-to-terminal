@@ -1,4 +1,6 @@
 # Add to Terminal × DSH Web —— 选中代码一键送进 DSH 输入框（设计与实现记录）
+> **Historical note (2026-12, refactor 0.7.0/0.4.0):** 本文记录的是重构前插件 0.3.0 / 扩展 0.6.0 的设计与事故复盘，仍具参考价值，但其中的鉴权假设、路由、页面选择 UI、发现文件和写入队列语义都已变更。当前架构请以仓库根 `README.md`、`packages/vscode-add-to-terminal/README.md`、`packages/dsh-add-to-terminal/README.md` 和 `packages/protocol/README.md` 为准。
+>
 > **关于本文档** —— 这是 Add to Terminal × DSH Web 桥接的完整记录：方案对比 → 定稿 → 实现 → 两次线上事故复盘。
 >
 > - 当前状态：插件 `packages/dsh-add-to-terminal`（0.3.0）+ 扩展 `packages/vscode-add-to-terminal`（0.6.0）；
@@ -1262,4 +1264,3 @@ M2 + M3 的代码已按 H.3 落地，`pnpm check` 全绿（宿主 32/32 + 页面
 - 桌面版里 **SSE 经 `dsh-app://app` 转发的长连接稳定性**（HMR 在同一路径上天天跑，是强证据，但仍建议挂 10 分钟）；
 - 在 `desktop` profile 里实际启用插件后的端到端投递；
 - Windows 上 `dsh://open` 的实际聚焦行为（协议已注册；运行中走 `second-instance`）。
-

@@ -1,5 +1,8 @@
 .DS_Store
 node_modules
 out
+out-test
 *.vsix
 .vscode-test/
+packages/protocol/dist/
+*.js.map

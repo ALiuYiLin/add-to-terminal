@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 — Protocol v1 / DSH 0.3 auth / automatic target
+
+- **Explicit route admission**: DSH 0.3 requires `auth` on route registrations. Extension-facing `/v1/info`, `/v1/status`, `/v1/context` and `/v1/push` declare `anonymous` at the DSH layer and keep their own bridge-token/Origin checks; page-facing `/v1/stream`, `/v1/present` and `/v1/ack` require DSH authentication and same-origin. This fixes the 401 that previously looked like "no connected DSH page".
+- **Protocol v1**: routes moved under `/dsh-add-to-terminal/v1`; all request/response shapes, discovery records, guards and route names live in `@add-to-terminal/protocol`. Major protocol mismatches are detected during discovery.
+- **Automatic active-session target**: `GET /v1/status` reports the active writable session; `POST /v1/push` picks the most recently focused writable page. No target list or page-picker API is exposed. The extension no longer needs to remember a page.
+- **Discovery schema 3**: per-instance records only; legacy `bridge.json` is no longer written or read. Discovery includes protocol, plugin version and the actual bound scheme/host.
+- **No implicit page queue**: a composer that is not mounted receives `no-composer`; the Host returns the failure immediately. Successful and failed writes are idempotent by nonce and re-acknowledged on duplicates.
+- **Lifecycle cleanup**: connection/state is owned by the Client `apply` instance instead of module globals; every listener, timer, stream and slot registration is disposed on unload/HMR.
+- **Server config**: added `engines.dsh: ^0.3.0-rc.2`; `host.ts`/`client.ts` split into `src/host` and `src/client`; build uses esbuild while `tsc` remains the type check.
+- **Tests**: host suite (37 checks) covers explicit route admission, token/origin checks, page auth, auto-target focus, SSE, idempotent ack, timeout and discovery cleanup; client suite (30 checks) covers ping gating, no queue, idempotency, composer unmount and web/desktop editions.
+
 ## 0.3.0 — DSH Desktop
 
 Same bridge, both DSH surfaces: references selected in VS Code land in the

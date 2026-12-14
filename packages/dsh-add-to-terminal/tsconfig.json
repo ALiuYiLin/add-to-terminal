@@ -6,9 +6,9 @@
     "moduleResolution": "Bundler",
     "strict": true,
     "skipLibCheck": true,
-    "outDir": "lib",
-    "rootDir": "src",
-    "types": ["node"]
+    "noEmit": true,
+    "types": ["node"],
+    "forceConsistentCasingInFileNames": true
   },
   "include": ["src"]
 }

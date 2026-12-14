@@ -9,11 +9,11 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "pnpm -r build",
-    "check": "pnpm --filter dsh-add-to-terminal check && pnpm --filter add-to-terminal check",
-    "compile": "pnpm --filter add-to-terminal compile",
-    "vsix": "pnpm --filter add-to-terminal package",
-    "publish:dsh": "pnpm --filter dsh-add-to-terminal publish --access public",
-    "publish:vscode": "pnpm --filter add-to-terminal publish"
+    "build": "pnpm --filter @add-to-terminal/protocol build && pnpm --filter add-to-terminal build && pnpm --filter dsh-add-to-terminal build",
+    "check": "pnpm build && pnpm --filter @add-to-terminal/protocol check && pnpm --filter add-to-terminal check && pnpm --filter dsh-add-to-terminal check",
+    "compile": "pnpm --filter add-to-terminal build",
+    "vsix": "pnpm build && pnpm --filter add-to-terminal package",
+    "publish:dsh": "pnpm build && pnpm --filter dsh-add-to-terminal publish --access public",
+    "publish:vscode": "pnpm build && pnpm --filter add-to-terminal publish"
   }
 }

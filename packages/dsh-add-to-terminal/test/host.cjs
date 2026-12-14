@@ -1,25 +1,26 @@
 /**
- * Host-half suite that runs the REAL compiled plugin (lib/host.js) against a
- * throwaway node:http server — no DSH profile install, no browser, nothing
- * written outside the OS temp dir (the bridge discovery file, removed on
- * dispose).
+ * Host-half suite: runs the REAL compiled plugin (lib/host.js) against a
+ * throwaway node:http server and a temp discovery root.
  *
- * Covers: /ping, token gate, Origin rejection, SSE connect, /present,
- * /targets, /context cwd, /push + ack, not-writable, not-connected, duplicate
- * tabId reconnect, no-ack timeout, discovery file contents, dispose cleanup.
+ * The fake server mirrors DSH 0.3's important admission rule: routes marked
+ * `required` need the DSH credential (a Cookie), while anonymous routes do
+ * not. This proves the extension-facing routes are explicitly anonymous and
+ * page-facing routes remain behind DSH authentication.
  */
+const assert = require('node:assert/strict');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
 const { pathToFileURL } = require('url');
+const protocol = require('@add-to-terminal/protocol');
 
 const HOST_PATH = path.join(__dirname, '..', 'lib', 'host.js');
+const PACKAGE_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
+const ROOT = path.join(os.tmpdir(), `dsh-add-to-terminal-host-${process.pid}-${Date.now()}`);
+const PAGE_COOKIE = 'dsh-desktop-session=test';
+const API = protocol.API_ROUTES;
 const SESSION_CWD = process.cwd();
-// Never touch a live instance's discovery file: point the plugin at our own.
-const DISCOVERY = path.join(os.tmpdir(), 'dsh-add-to-terminal-standalone', `bridge-${process.pid}.json`);
-process.env.DSH_ADD_TO_TERMINAL_BRIDGE_FILE = DISCOVERY;
-const ROUTE = '/dsh-add-to-terminal';
 
 const checks = [];
 function check(name, condition, detail) {
@@ -46,31 +47,37 @@ function waitFor(predicate, timeoutMs, label) {
 }
 
 class FakePage {
-    constructor(tabId, label) {
+    constructor(tabId) {
         this.tabId = tabId;
-        this.label = label;
         this.items = [];
         this.buffer = '';
         this.closed = false;
         this.hello = false;
+        this.status = 0;
     }
 
     connect(port) {
         return new Promise((resolve, reject) => {
             this.request = http.get(
-                { hostname: '127.0.0.1', port, path: `${ROUTE}/stream?tabId=${this.tabId}` },
+                {
+                    hostname: '127.0.0.1',
+                    port,
+                    path: `${API.stream}?tabId=${this.tabId}`,
+                    headers: { cookie: PAGE_COOKIE },
+                },
                 (response) => {
                     this.status = response.statusCode;
+                    if (response.statusCode !== 200) {
+                        response.resume();
+                        reject(new Error(`stream answered HTTP ${response.statusCode}`));
+                        return;
+                    }
                     response.setEncoding('utf8');
                     response.on('data', (chunk) => this.onData(chunk));
-                    response.on('close', () => {
-                        this.closed = true;
-                    });
-                    response.on('end', () => {
-                        this.closed = true;
-                    });
+                    response.on('close', () => { this.closed = true; });
+                    response.on('end', () => { this.closed = true; });
                     waitFor(() => this.hello, 2000, 'hello').then(resolve, reject);
-                }
+                },
             );
             this.request.on('error', reject);
         });
@@ -90,56 +97,58 @@ class FakePage {
             }
             if (event === 'hello') this.hello = true;
             else if (event === 'item') {
-                try {
-                    this.items.push(JSON.parse(data));
-                } catch {
-                    /* ignore */
-                }
+                try { this.items.push(JSON.parse(data)); } catch { /* ignore malformed test traffic */ }
             }
             index = this.buffer.indexOf('\n\n');
         }
     }
 
     close() {
-        try {
-            this.request.destroy();
-        } catch {
-            /* already gone */
-        }
+        try { this.request.destroy(); } catch { /* already gone */ }
     }
 }
 
-async function main() {
-    // ---------------------------------------------------- fake web server --
+function createServer(serverState) {
     const routes = new Map();
     const server = http.createServer((req, res) => {
         const pathname = new URL(req.url ?? '/', 'http://x').pathname;
-        const handler = routes.get(pathname);
-        if (handler === undefined) {
-            // Mirrors the shipped SPA fallback: HTML for anything unclaimed.
+        const route = routes.get(pathname);
+        if (route === undefined) {
             res.writeHead(200, { 'content-type': 'text/html' });
             res.end('<!doctype html><title>DSH</title>');
             return;
         }
-        void handler(req, res);
+        // Mirror DSH WebServer admission: `required` needs a live Peer. The
+        // fake peer is established by the DSH Desktop cookie.
+        if (route.auth === 'required' && req.headers.cookie !== PAGE_COOKIE) {
+            res.writeHead(401, { 'content-type': 'text/plain' });
+            res.end('unauthorized');
+            return;
+        }
+        void route.handler(req, res);
     });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const port = server.address().port;
-
-    let sessionQuery;
-    const fakeWebServer = {
-        port,
+    const webServer = {
+        port: 0,
         host: '127.0.0.1',
+        protocol: 'http:',
         register(route) {
-            routes.set(route.path, route.handler);
+            routes.set(route.path, route);
             return () => routes.delete(route.path);
         },
     };
+    return { server, routes, webServer, state: serverState };
+}
+
+async function startHost(module, options) {
+    const state = { sessionQuery: options.sessionQuery };
+    const fake = createServer(state);
+    await new Promise((resolve) => fake.server.listen(0, '127.0.0.1', resolve));
+    fake.webServer.port = fake.server.address().port;
     let dispose = () => {};
     const ctx = {
         get(name) {
-            if (name === 'webServer') return fakeWebServer;
-            if (name === 'sessionQuery') return sessionQuery;
+            if (name === 'webServer') return fake.webServer;
+            if (name === 'sessionQuery') return state.sessionQuery;
             return undefined;
         },
         effect(callback) {
@@ -147,218 +156,208 @@ async function main() {
             return () => {};
         },
     };
-
-    const request = (targetPort, method, pathname, payload, options = {}) =>
-        new Promise((resolve, reject) => {
-            const body = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload), 'utf8');
-            const headers = {};
-            if (body) {
-                headers['content-type'] = 'application/json';
-                headers['content-length'] = body.length;
-            }
-            if (options.token) headers['x-dsh-bridge-token'] = options.token;
-            if (options.origin) headers.origin = options.origin;
-            const request = http.request(
-                { hostname: '127.0.0.1', port: targetPort, path: `${ROUTE}${pathname}`, method, headers },
-                (response) => {
-                    const chunks = [];
-                    response.on('data', (chunk) => chunks.push(chunk));
-                    response.on('end', () => {
-                        const text = Buffer.concat(chunks).toString('utf8');
-                        let json;
-                        try {
-                            json = JSON.parse(text);
-                        } catch {
-                            json = undefined;
-                        }
-                        resolve({ status: response.statusCode, json, text, type: response.headers['content-type'] });
-                    });
-                }
-            );
-            request.on('error', reject);
-            if (body) request.write(body);
-            request.end();
-        });
-    const api = (method, pathname, payload, options = {}) => request(port, method, pathname, payload, options);
-
-    // ------------------------------------------------------ load the plugin --
-    const module = await import(pathToFileURL(HOST_PATH).href);
-    check('host: the compiled module exports name + apply', module.name === 'dsh-add-to-terminal' && typeof module.apply === 'function', { name: module.name });
-    module.apply(ctx);
-
-    // ------------------------------------------------------------- /ping ----
-    const ping = await api('GET', '/ping');
-    check('host: /ping answers with the bridge marker', ping.status === 200 && ping.json?.bridge === 'dsh-add-to-terminal', ping.json);
-    check('host: /ping is JSON, not the SPA fallback', String(ping.type).includes('application/json'), ping.type);
-
-    // ---------------------------------------------------------- discovery ---
-    const discovery = JSON.parse(fs.readFileSync(DISCOVERY, 'utf8'));
-    check('host: discovery file carries url/port/token', discovery.port === port && discovery.url === `http://127.0.0.1:${port}` && typeof discovery.token === 'string' && discovery.token.length > 20, discovery);
-    const token = discovery.token;
-
-    const instancesDir = path.join(path.dirname(DISCOVERY), 'instances');
-    const instanceFile = path.join(instancesDir, `${discovery.instanceId}.json`);
-    check(
-        'host: discovery is schema 2 with an instance id and an edition',
-        discovery.schema === 2 && typeof discovery.instanceId === 'string' && discovery.instanceId.length > 10 && discovery.edition === 'web',
-        discovery
-    );
-    check('host: a per-instance file sits next to the legacy file', fs.existsSync(instanceFile), instanceFile);
-    const instancePayload = fs.existsSync(instanceFile) ? JSON.parse(fs.readFileSync(instanceFile, 'utf8')) : {};
-    check(
-        'host: the instance file matches the legacy rendezvous',
-        instancePayload.token === discovery.token && instancePayload.instanceId === discovery.instanceId && instancePayload.port === discovery.port,
-        instancePayload
-    );
-    const packageVersion = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
-    check(
-        'host: /ping reports the instance identity and package version',
-        ping.json?.instanceId === discovery.instanceId && ping.json?.edition === 'web' && ping.json?.schema === 2 && ping.json?.pluginVersion === packageVersion,
-        { ping: ping.json, packageVersion }
-    );
-
-    // ------------------------------------------------------- auth / origin --
-    check('host: /targets without a token is 401', (await api('GET', '/targets')).status === 401);
-    check('host: /targets with a wrong token is 401', (await api('GET', '/targets', undefined, { token: 'x'.repeat(token.length) })).status === 401);
-    const withOrigin = await api('GET', '/targets', undefined, { token, origin: 'http://evil.example' });
-    check('host: an extension endpoint rejects any browser Origin', withOrigin.status === 401, { status: withOrigin.status });
-    const pageOrigin = await api('POST', '/present', { tabId: 'nope', writable: true }, { origin: 'http://evil.example' });
-    check('host: a page endpoint rejects a cross-origin request', pageOrigin.status === 403, { status: pageOrigin.status });
-
-    // ------------------------------------------------------ page lifecycle --
-    const tabId = 'standalone1';
-    const page = new FakePage(tabId, 'ignored');
-    await page.connect(port);
-    check('host: the stream sends hello', page.hello === true && page.status === 200, { hello: page.hello, status: page.status });
-
-    await api('POST', '/present', { tabId, label: 'docs.10coding-demos · 线性代数讲义', writable: true, sessionId: 'session-1', focused: true });
-    let targets = await api('GET', '/targets', undefined, { token });
-    const mine = (targets.json?.targets ?? []).filter((entry) => entry.tabId === tabId);
-    check(
-        'host: /targets lists the page with its label and writability',
-        mine.length === 1 && mine[0].label === 'docs.10coding-demos · 线性代数讲义' && mine[0].writable === true,
-        mine
-    );
-
-    // --------------------------------------------------------------- push ---
-    const pushPromise = api('POST', '/push', { tabId, text: '@standalone.ts:1-2', nonce: 'n1' }, { token });
-    await waitFor(() => page.items.length === 1, 3000, 'the pushed item');
-    check('host: the item carries the exact text and nonce', page.items[0]?.text === '@standalone.ts:1-2' && page.items[0]?.nonce === 'n1', page.items);
-    await api('POST', '/ack', { nonce: 'n1', ok: true });
-    const pushed = await pushPromise;
-    check('host: ack turns the push into delivered:true', pushed.json?.ok === true && pushed.json.delivered === true, pushed.json);
-    check('host: the push response names the target', pushed.json?.label === 'docs.10coding-demos · 线性代数讲义', pushed.json?.label);
-
-    const wrongInstance = await api('POST', '/push', { instanceId: 'another-instance', tabId, text: '@x.ts:4', nonce: 'n6' }, { token });
-    check(
-        'host: a push for a different instance is refused without touching the page',
-        wrongInstance.json?.reason === 'wrong-instance' && wrongInstance.json?.instanceId === discovery.instanceId && page.items.length === 1,
-        { json: wrongInstance.json, items: page.items.length }
-    );
-
-    // ------------------------------------------------------------ /context --
-    sessionQuery = { async filterSessions() { return [{ header: { cwd: SESSION_CWD } }]; } };
-    const withQuery = await api('GET', `/context?tabId=${tabId}`, undefined, { token });
-    check('host: /context reads the session cwd', withQuery.json?.cwd === SESSION_CWD, withQuery.json);
-    sessionQuery = undefined;
-    const withoutQuery = await api('GET', `/context?tabId=${tabId}`, undefined, { token });
-    check('host: /context degrades to cwd:null without the session service', withoutQuery.status === 200 && withoutQuery.json?.cwd === null, withoutQuery.json);
-
-    // ------------------------------------------------- refusal paths -------
-    await api('POST', '/present', { tabId, writable: false });
-    const refused = await api('POST', '/push', { tabId, text: '@x.ts:1', nonce: 'n2' }, { token });
-    check('host: not writable -> not-writable, nothing pushed', refused.json?.reason === 'not-writable' && page.items.length === 1, { json: refused.json, items: page.items.length });
-    const missing = await api('POST', '/push', { tabId: 'no-such-tab', text: '@x.ts:2', nonce: 'n3' }, { token });
-    check('host: unknown tab -> not-connected', missing.json?.reason === 'not-connected', missing.json);
-    const noPage = await api('POST', '/push', { tabId: 'auto', text: '@x.ts:3', nonce: 'n4' }, { token });
-    check('host: a lone unwritable page is attempted, then refused', noPage.json?.reason === 'not-writable', noPage.json);
-
-    // ------------------------------------------------- reconnect semantics --
-    await api('POST', '/present', { tabId, writable: true });
-    const reloaded = new FakePage(tabId, 'ignored');
-    await reloaded.connect(port);
-    await waitFor(() => page.closed === true, 2000, 'the stale socket to retire').catch(() => undefined);
-    targets = await api('GET', '/targets', undefined, { token });
-    check('host: reconnect keeps exactly one entry for the tabId', (targets.json?.targets ?? []).filter((entry) => entry.tabId === tabId).length === 1, targets.json);
-    check('host: reconnect retires the stale socket', page.closed === true, { closed: page.closed });
-
-    // ---------------------------------------------------------- no ack ------
-    // The reconnected socket is the live one now, so present on it.
-    await api('POST', '/present', { tabId, label: 'docs.10coding-demos · 线性代数讲义', writable: true });
-    const started = Date.now();
-    const noAck = await api('POST', '/push', { tabId, text: '@noack.ts:1', nonce: 'n5' }, { token });
-    const waited = Date.now() - started;
-    check('host: a silent page ends as no-ack after the timeout', noAck.json?.reason === 'no-ack' && waited >= 2300, { json: noAck.json, waited });
-
-    // ------------------------------------------------- second instance ------
-    // DSH Desktop and `dsh web` may run at the same time. A second host in this
-    // process (its own server, its own discovery root) must publish its own
-    // instance file without stealing the first one's legacy rendezvous.
-    const secondRoutes = new Map();
-    const secondServer = http.createServer((req, res) => {
-        const pathname = new URL(req.url ?? '/', 'http://x').pathname;
-        const handler = secondRoutes.get(pathname);
-        if (handler === undefined) {
-            res.writeHead(200, { 'content-type': 'text/html' });
-            res.end('<!doctype html><title>DSH</title>');
-            return;
+    module.apply(ctx, { edition: options.edition, discoveryRoot: options.discoveryRoot ?? ROOT });
+    const request = (method, pathname, payload, requestOptions = {}) => new Promise((resolve, reject) => {
+        const body = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload), 'utf8');
+        const headers = {};
+        if (body !== undefined) {
+            headers['content-type'] = 'application/json';
+            headers['content-length'] = body.length;
         }
-        void handler(req, res);
+        if (requestOptions.token !== undefined) headers[protocol.TOKEN_HEADER] = requestOptions.token;
+        if (requestOptions.origin !== undefined) headers.origin = requestOptions.origin;
+        if (requestOptions.cookie === true) headers.cookie = PAGE_COOKIE;
+        const req = http.request(
+            { hostname: '127.0.0.1', port: fake.webServer.port, path: pathname, method, headers },
+            (res) => {
+                const chunks = [];
+                res.on('data', (chunk) => chunks.push(chunk));
+                res.on('end', () => {
+                    const text = Buffer.concat(chunks).toString('utf8');
+                    let json;
+                    try { json = JSON.parse(text); } catch { json = undefined; }
+                    resolve({ status: res.statusCode, json, text, type: res.headers['content-type'] });
+                });
+            },
+        );
+        req.on('error', reject);
+        if (body !== undefined) req.write(body);
+        req.end();
     });
-    await new Promise((resolve) => secondServer.listen(0, '127.0.0.1', resolve));
-    const secondPort = secondServer.address().port;
-    let secondDispose = () => {};
-    module.apply({
-        get(name) {
-            if (name === 'webServer') {
-                return {
-                    port: secondPort,
-                    host: '127.0.0.1',
-                    register(route) {
-                        secondRoutes.set(route.path, route.handler);
-                        return () => secondRoutes.delete(route.path);
-                    },
-                };
-            }
-            return undefined;
+    return {
+        ...fake,
+        state,
+        ctx,
+        api: request,
+        dispose: () => dispose(),
+        close: async () => {
+            try { dispose(); } catch { /* ignore */ }
+            await new Promise((resolve) => fake.server.close(resolve));
         },
-        effect(callback) {
-            secondDispose = callback();
-            return () => {};
-        },
-    }, { edition: 'desktop' });
-    const secondPing = await request(secondPort, 'GET', '/ping');
-    const secondId = secondPing.json?.instanceId;
-    const secondFile = path.join(instancesDir, `${secondId}.json`);
-    check(
-        'host: a second instance publishes its own file and its own edition',
-        typeof secondId === 'string' && secondId !== discovery.instanceId && secondPing.json?.edition === 'desktop' && fs.existsSync(secondFile),
-        { secondId, edition: secondPing.json?.edition, file: secondFile }
-    );
-    check(
-        'host: the second instance leaves the legacy file to the first',
-        JSON.parse(fs.readFileSync(DISCOVERY, 'utf8')).token === discovery.token,
-        DISCOVERY
-    );
-    secondDispose();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    check(
-        'host: disposing the second instance removes only its own file',
-        fs.existsSync(secondFile) === false && fs.existsSync(DISCOVERY) === true,
-        { secondFile: fs.existsSync(secondFile), legacy: fs.existsSync(DISCOVERY) }
-    );
-    secondServer.close();
+    };
+}
 
-    // ----------------------------------------------------------- dispose ----
-    reloaded.close();
-    dispose();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    check('host: dispose removes the discovery file', fs.existsSync(DISCOVERY) === false, DISCOVERY);
-    check('host: dispose removes the per-instance file', fs.existsSync(instanceFile) === false, instanceFile);
-    const afterDispose = await api('GET', '/ping');
-    check('host: dispose unregisters the routes (fallback answers again)', afterDispose.json === undefined && afterDispose.text.includes('<!doctype html>'), afterDispose.status);
+async function main() {
+    fs.rmSync(ROOT, { recursive: true, force: true });
+    const module = await import(pathToFileURL(HOST_PATH).href);
+    check('host: exports name + apply', module.name === 'dsh-add-to-terminal' && typeof module.apply === 'function', { name: module.name });
 
-    server.close();
+    const host = await startHost(module, { edition: 'web' });
+    let page;
+    let reloaded;
+    let instanceId;
+
+    try {
+        // ------------------------------------------------ route admission ---
+        check('host: /info declares DSH-level anonymous', host.routes.get(API.info)?.auth === 'anonymous', host.routes.get(API.info)?.auth);
+        check('host: /status is anonymous at DSH layer + bridge token gated', host.routes.get(API.status)?.auth === 'anonymous', host.routes.get(API.status)?.auth);
+        check('host: /context is anonymous at DSH layer + bridge token gated', host.routes.get(API.context)?.auth === 'anonymous', host.routes.get(API.context)?.auth);
+        check('host: /push is anonymous at DSH layer + bridge token gated', host.routes.get(API.push)?.auth === 'anonymous', host.routes.get(API.push)?.auth);
+        check('host: /stream requires DSH authentication', host.routes.get(API.stream)?.auth === 'required', host.routes.get(API.stream)?.auth);
+        check('host: /present requires DSH authentication', host.routes.get(API.present)?.auth === 'required', host.routes.get(API.present)?.auth);
+        check('host: /ack requires DSH authentication', host.routes.get(API.ack)?.auth === 'required', host.routes.get(API.ack)?.auth);
+
+        // ------------------------------------------------------- /info ------
+        const info = await host.api('GET', API.info);
+        check('host: /info answers 200 without a DSH cookie', info.status === 200 && info.json?.ok === true, { status: info.status, json: info.json });
+        check('host: /info identifies bridge/protocol/plugin', info.json?.bridge === protocol.BRIDGE_NAME
+            && info.json?.protocol === protocol.PROTOCOL_VERSION
+            && info.json?.schema === protocol.DISCOVERY_SCHEMA
+            && info.json?.pluginVersion === PACKAGE_VERSION, info.json);
+        instanceId = info.json?.instanceId;
+
+        // ---------------------------------------------------- discovery ------
+        const recordFile = path.join(ROOT, 'instances', `${instanceId}.json`);
+        const record = protocol.parseDiscovery(JSON.parse(fs.readFileSync(recordFile, 'utf8')));
+        check('host: per-instance discovery is schema 3', record !== undefined && record.schema === 3 && record.protocol === protocol.PROTOCOL_VERSION, fs.readFileSync(recordFile, 'utf8'));
+        check('host: discovery carries url/port/host edition/token', record?.port === host.webServer.port
+            && record?.url === `http://127.0.0.1:${host.webServer.port}`
+            && record?.edition === 'web'
+            && typeof record?.token === 'string'
+            && record.token.length > 20, record);
+        check('host: no legacy bridge.json is written', fs.existsSync(path.join(ROOT, 'bridge.json')) === false, ROOT);
+        const token = record.token;
+
+        // ------------------------------------------------- auth / origin ----
+        check('host: status without token is 401', (await host.api('GET', API.status)).status === 401);
+        check('host: status with a wrong token is 401', (await host.api('GET', API.status, undefined, { token: 'x'.repeat(token.length) })).status === 401);
+        check('host: an extension endpoint rejects any browser Origin', (await host.api('GET', API.status, undefined, { token, origin: 'http://evil.example' })).status === 401);
+        const crossOrigin = await host.api('POST', API.present, { tabId: 'nope', writable: true }, { origin: 'http://evil.example', cookie: true });
+        check('host: a page endpoint rejects a cross-origin request', crossOrigin.status === 403, crossOrigin.status);
+        check('host: a required page endpoint rejects a request without DSH auth', (await host.api('POST', API.present, { tabId: 'nope', writable: true })).status === 401);
+
+        // -------------------------------------------------- page lifecycle --
+        page = new FakePage('tab-one');
+        await page.connect(host.webServer.port);
+        check('host: SSE stream sends hello', page.hello === true && page.status === 200, { hello: page.hello, status: page.status });
+        await host.api('POST', API.present, {
+            tabId: 'tab-one',
+            label: 'docs.10coding-demos · 线性代数讲义',
+            writable: true,
+            sessionId: 'session-1',
+            focused: true,
+        }, { cookie: true });
+        let status = await host.api('GET', API.status, undefined, { token });
+        check('host: status lists the active writable session', status.json?.target?.label === 'docs.10coding-demos · 线性代数讲义'
+            && status.json?.target?.writable === true
+            && status.json?.pageCount === 1, status.json);
+
+        // ---------------------------------------------------- context -------
+        host.state.sessionQuery = { async filterSessions() { return [{ header: { cwd: SESSION_CWD } }]; } };
+        const context = await host.api('GET', API.context, undefined, { token });
+        check('host: context reads the selected session cwd', context.json?.ok === true
+            && context.json?.cwd === SESSION_CWD
+            && context.json?.target?.label === 'docs.10coding-demos · 线性代数讲义', context.json);
+        host.state.sessionQuery = undefined;
+        const noQuery = await host.api('GET', API.context, undefined, { token });
+        check('host: context degrades to cwd:null without sessionQuery', noQuery.status === 200 && noQuery.json?.cwd === null, noQuery.json);
+
+        // ------------------------------------------------------- push -------
+        const pushPromise = host.api('POST', API.push, {
+            instanceId,
+            nonce: 'n1',
+            text: '@src/standalone.ts:1-2',
+        }, { token });
+        await waitFor(() => page.items.length === 1, 3000, 'the pushed item');
+        check('host: push reaches the page with text and nonce', page.items[0]?.text === '@src/standalone.ts:1-2' && page.items[0]?.nonce === 'n1', page.items);
+        await host.api('POST', API.ack, { nonce: 'n1', ok: true }, { cookie: true });
+        const pushed = await pushPromise;
+        check('host: ack turns push into delivered', pushed.json?.ok === true && pushed.json?.delivered === true && pushed.json?.label === 'docs.10coding-demos · 线性代数讲义', pushed.json);
+
+        const wrongInstance = await host.api('POST', API.push, { instanceId: 'another-instance', nonce: 'n6', text: '@x.ts:4' }, { token });
+        check('host: wrong instance is refused without touching the page', wrongInstance.json?.reason === 'wrong-instance' && page.items.length === 1, wrongInstance.json);
+
+        const tooLong = await host.api('POST', API.push, { instanceId, nonce: 'n7', text: 'x'.repeat(protocol.MAX_TEXT_CHARS + 1) }, { token });
+        check('host: overlong text is refused with 413', tooLong.status === 413, tooLong.status);
+
+        // ------------------------------------------ selection by focus -----
+        const pageTwo = new FakePage('tab-two');
+        await pageTwo.connect(host.webServer.port);
+        await host.api('POST', API.present, { tabId: 'tab-two', label: 'other · session', writable: true, sessionId: 'session-2', focused: false }, { cookie: true });
+        status = await host.api('GET', API.status, undefined, { token });
+        check('host: without focus change the first page remains active', status.json?.target?.tabId === 'tab-one', status.json?.target);
+        await host.api('POST', API.present, { tabId: 'tab-two', focused: true }, { cookie: true });
+        status = await host.api('GET', API.status, undefined, { token });
+        check('host: the most recently focused writable page wins', status.json?.target?.tabId === 'tab-two', status.json?.target);
+        pageTwo.close();
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+            status = await host.api('GET', API.status, undefined, { token });
+            if (status.json?.pageCount === 1) break;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        check('host: closing a page frees its connection', status.json?.pageCount === 1, status.json);
+
+        // Keep tab-one active for the remaining checks.
+        await host.api('POST', API.present, { tabId: 'tab-one', label: 'docs.10coding-demos · 线性代数讲义', writable: true, focused: true }, { cookie: true });
+
+        // ------------------------------------------------- refusal paths ----
+        await host.api('POST', API.present, { tabId: 'tab-one', writable: false }, { cookie: true });
+        const noWritable = await host.api('POST', API.push, { instanceId, nonce: 'n2', text: '@x.ts:1' }, { token });
+        check('host: no writable page -> no-writable-page', noWritable.json?.reason === 'no-writable-page' && page.items.length === 1, noWritable.json);
+        const unknownTab = await host.api('POST', API.present, { tabId: 'missing', writable: true }, { cookie: true });
+        check('host: present for an unknown tab is 404', unknownTab.status === 404 && unknownTab.json?.error === 'unknown-tab', unknownTab.json);
+
+        // ----------------------------------------------------- no-ack -------
+        await host.api('POST', API.present, { tabId: 'tab-one', writable: true }, { cookie: true });
+        const noAckStarted = Date.now();
+        const noAck = await host.api('POST', API.push, { instanceId, nonce: 'n5', text: '@noack.ts:1' }, { token });
+        const noAckWaited = Date.now() - noAckStarted;
+        check('host: a silent page ends as no-ack after the timeout', noAck.json?.reason === 'no-ack' && noAckWaited >= 2200, { json: noAck.json, waited: noAckWaited });
+
+        // --------------------------------------------------- reconnect ------
+        reloaded = new FakePage('tab-one');
+        await reloaded.connect(host.webServer.port);
+        await waitFor(() => page.closed === true, 2000, 'the stale socket to retire').catch(() => undefined);
+        status = await host.api('GET', API.status, undefined, { token });
+        check('host: reconnect retires the stale socket', page.closed === true, page.closed);
+        check('host: reconnect keeps one connection for the tab', status.json?.pageCount === 1, status.json);
+
+        // ------------------------------------------- second instance --------
+        const second = await startHost(module, { edition: 'desktop', discoveryRoot: ROOT });
+        try {
+            const secondInfo = await second.api('GET', API.info);
+            const secondFile = path.join(ROOT, 'instances', `${secondInfo.json?.instanceId}.json`);
+            check('host: second instance publishes its own file and edition', secondInfo.json?.instanceId !== instanceId
+                && secondInfo.json?.edition === 'desktop'
+                && fs.existsSync(secondFile), { second: secondInfo.json, file: secondFile });
+            second.dispose();
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            check('host: disposing one instance removes only its own file', fs.existsSync(secondFile) === false && fs.existsSync(recordFile) === true, {
+                second: fs.existsSync(secondFile),
+                first: fs.existsSync(recordFile),
+            });
+        } finally {
+            await second.close();
+        }
+    } finally {
+        if (reloaded !== undefined) reloaded.close();
+        if (page !== undefined) page.close();
+        await host.close();
+    }
+
+    check('host: dispose removes its discovery file', fs.existsSync(path.join(ROOT, 'instances', `${instanceId}.json`)) === false, instanceId);
+    fs.rmSync(ROOT, { recursive: true, force: true });
+
     const failed = checks.filter((entry) => entry.ok !== true);
     console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);
     process.exit(failed.length > 0 ? 1 : 0);
@@ -366,5 +365,6 @@ async function main() {
 
 main().catch((error) => {
     console.error('[suite failure]', error);
+    try { fs.rmSync(ROOT, { recursive: true, force: true }); } catch { /* ignore */ }
     process.exitCode = 1;
 });

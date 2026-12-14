@@ -1,756 +1,810 @@
-/**
- * dsh-add-to-terminal — Host half (TypeScript source).
- *
- * A loopback-only rendezvous between the "Add to Terminal" VS Code extension
- * and every open DSH page — a browser tab (DSH Web) or the window of DSH
- * Desktop, whose page runs on the internal `dsh-app://app` origin and reaches
- * this server through the Electron shell's request forwarding:
- *
- *   VS Code extension --POST /push--> this plugin --SSE--> DSH page
- *                                                        (writes the
- *                                                         composer draft)
- *
- * Discovery: each running DSH host publishes itself in
- *   <os.tmpdir()>/dsh-add-to-terminal/instances/<instanceId>.json
- * with its URL, bearer token, edition (`desktop` | `web`), profile and pid, so
- * the extension can tell several hosts apart (DSH Desktop + `dsh web` can run
- * side by side). A legacy `bridge.json` next to it is still maintained for
- * older extension versions; it is never stolen from another live instance.
- *
- * Endpoints (all under `/dsh-add-to-terminal`):
- *   GET  /ping      any: "is the bridge behind this URL?" plus this instance's
- *                   identity (used by the page half before it opens a stream,
- *                   and by the extension to label discovered bridges)
- *   GET  /targets   extension: list connected pages           (token)
- *   GET  /context   extension: the target page's session cwd   (token)
- *   POST /push      extension: deliver text to one page        (token)
- *   GET  /stream    page: SSE connection for one tab
- *   POST /present   page: report label / writability / focus / edition
- *   POST /ack       page: confirm the draft write
- *
- * Trust model: the Web server carries no authentication or origin policy of
- * its own, so this route owns both. Extension endpoints require the bearer
- * token and reject any request that carries an `Origin` (a browser could
- * otherwise post cross-origin without a preflight). Page endpoints require a
- * same-origin request; DSH Desktop forwards them with no `Origin` at all, so
- * the same rule covers both editions. Nothing here can submit a prompt: the
- * page only writes the draft, exactly like typing.
- *
- * Boot reliability: only `webServer` is a hard dependency, so the routes go up
- * as early as possible; the session query service is optional and only read
- * for the advisory `/context` answer.
- */
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { createRequire } from 'node:module';
-const ROUTE = '/dsh-add-to-terminal';
-const MAX_BODY_BYTES = 64 * 1024;
-const MAX_TEXT_CHARS = 20_000;
-const ACK_TIMEOUT_MS = 2500;
-const SSE_PING_MS = 25_000;
-const TOKEN_HEADER = 'x-dsh-bridge-token';
-/** Discovery schema: 1 = single legacy file, 2 = per-instance files + legacy. */
-const SCHEMA = 2;
-const FALLBACK_PLUGIN_VERSION = '0.3.0';
-/** A dead instance's file is only pruned once it is also this old. */
-const STALE_INSTANCE_MS = 7 * 24 * 60 * 60 * 1000;
-export const name = 'dsh-add-to-terminal';
-/** Package version stamped into discovery and /ping; falls back when the manifest is unreadable. */
-function pluginVersion() {
-    try {
-        const manifest = createRequire(import.meta.url)('../package.json');
-        return typeof manifest.version === 'string' && manifest.version !== '' ? manifest.version : FALLBACK_PLUGIN_VERSION;
-    }
-    catch {
-        return FALLBACK_PLUGIN_VERSION;
-    }
+// src/host/index.ts
+import crypto3 from "node:crypto";
+
+// ../protocol/dist/index.mjs
+var BRIDGE_NAME = "dsh-add-to-terminal";
+var PROTOCOL_VERSION = 1;
+var DISCOVERY_SCHEMA = 3;
+var BRIDGE_ROUTE = "/dsh-add-to-terminal";
+var API_PREFIX = `${BRIDGE_ROUTE}/v1`;
+var TOKEN_HEADER = "x-dsh-bridge-token";
+var MAX_BODY_BYTES = 64 * 1024;
+var MAX_TEXT_CHARS = 2e4;
+var ACK_TIMEOUT_MS = 2500;
+var SSE_PING_MS = 25e3;
+var DISCOVERY_REFRESH_MS = 3e4;
+var STALE_INSTANCE_MS = 7 * 24 * 60 * 60 * 1e3;
+var MAX_TAB_ID_CHARS = 64;
+var MAX_LABEL_CHARS = 160;
+var MAX_CLIENT_CHARS = 40;
+var MAX_STAGE_CHARS = 40;
+var MAX_NOTE_CHARS = 280;
+var MAX_NONCE_CHARS = 80;
+var API_ROUTES = {
+  info: `${API_PREFIX}/info`,
+  status: `${API_PREFIX}/status`,
+  context: `${API_PREFIX}/context`,
+  push: `${API_PREFIX}/push`,
+  stream: `${API_PREFIX}/stream`,
+  present: `${API_PREFIX}/present`,
+  ack: `${API_PREFIX}/ack`
+};
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-const PLUGIN_VERSION = pluginVersion();
-/**
- * DSH Desktop forks its host process from Electron's Node mode, and the fork
- * entry is always `.../dsh-desktop-host/lib/index.js`. That entry path is the
- * reliable marker: `ELECTRON_RUN_AS_NODE` alone is too weak because anything
- * the shell spawns in Node mode inherits it (a plain `node` run inside the
- * desktop process tree included). `.send`/`.connected` cover a rewritten entry
- * path, since the desktop host is the only DSH host started over IPC.
- */
-function detectEdition(config) {
-    if (config?.edition !== undefined)
-        return config.edition;
-    const fromEnv = process.env.DSH_ADD_TO_TERMINAL_EDITION;
-    if (fromEnv === 'desktop' || fromEnv === 'web' || fromEnv === 'cli' || fromEnv === 'unknown')
-        return fromEnv;
-    const entry = process.argv[1] ?? '';
-    if (/[\\/]dsh-desktop-host[\\/]lib[\\/]index\.js$/u.test(entry))
-        return 'desktop';
-    if (typeof process.send === 'function' && process.connected === true)
-        return 'desktop';
-    return 'web';
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.length > 0;
 }
-/** The profile name when the host was started from `<DSH_HOME>/profiles/<name>`. */
-function detectProfile() {
-    try {
-        const cwd = process.cwd();
-        return path.basename(path.dirname(cwd)) === 'profiles' ? path.basename(cwd) : undefined;
-    }
-    catch {
-        return undefined;
-    }
+function isDshEdition(value) {
+  return value === "desktop" || value === "web" || value === "cli" || value === "unknown";
 }
-/** Whether another process with this pid still exists (EPERM means "exists, not ours"). */
-function isPidAlive(pid) {
-    if (!Number.isSafeInteger(pid) || pid <= 0)
-        return false;
-    try {
-        process.kill(pid, 0);
-        return true;
-    }
-    catch (error) {
-        return error.code === 'EPERM';
-    }
+function isBridgeReason(value) {
+  return value === "no-page" || value === "no-writable-page" || value === "not-writable" || value === "no-ack" || value === "insert-failed" || value === "no-composer" || value === "wrong-instance" || value === "text-too-long" || value === "invalid-request" || value === "disposed" || value === "unknown";
 }
-export function apply(ctx, config) {
-    const resolved = ctx.get('webServer');
-    if (resolved === undefined) {
-        console.warn('[dsh-add-to-terminal] webServer service unavailable; bridge disabled');
+function isOptionalString(value) {
+  return value === void 0 || typeof value === "string";
+}
+function parsePresentRequest(raw) {
+  if (!isRecord(raw) || !isNonEmptyString(raw.tabId)) return void 0;
+  const tabId = raw.tabId.slice(0, MAX_TAB_ID_CHARS);
+  const request = { tabId };
+  if (typeof raw.label === "string" && raw.label.trim() !== "") request.label = raw.label.trim().slice(0, MAX_LABEL_CHARS);
+  if (typeof raw.writable === "boolean") request.writable = raw.writable;
+  if (raw.sessionId === null || typeof raw.sessionId === "string") request.sessionId = raw.sessionId;
+  if (isDshEdition(raw.edition)) request.edition = raw.edition;
+  if (raw.client === null) request.client = null;
+  else if (typeof raw.client === "string") request.client = raw.client.slice(0, MAX_CLIENT_CHARS);
+  if (raw.stage === null) request.stage = null;
+  else if (typeof raw.stage === "string") request.stage = raw.stage.slice(0, MAX_STAGE_CHARS);
+  if (raw.note === null) request.note = null;
+  else if (typeof raw.note === "string") request.note = raw.note.slice(0, MAX_NOTE_CHARS);
+  if (typeof raw.focused === "boolean") request.focused = raw.focused;
+  return request;
+}
+function parseAckRequest(raw) {
+  if (!isRecord(raw) || !isNonEmptyString(raw.nonce) || typeof raw.ok !== "boolean") return void 0;
+  const request = { nonce: raw.nonce.slice(0, MAX_NONCE_CHARS), ok: raw.ok };
+  if (typeof raw.reason === "string" && raw.reason !== "") request.reason = raw.reason.slice(0, 120);
+  return request;
+}
+function parsePushRequest(raw) {
+  if (!isRecord(raw) || !isNonEmptyString(raw.nonce) || typeof raw.text !== "string") return void 0;
+  if (!isOptionalString(raw.instanceId)) return void 0;
+  return {
+    ...typeof raw.instanceId === "string" && raw.instanceId !== "" ? { instanceId: raw.instanceId.slice(0, MAX_TAB_ID_CHARS) } : {},
+    nonce: raw.nonce.slice(0, MAX_NONCE_CHARS),
+    text: raw.text
+  };
+}
+
+// src/host/deliveryService.ts
+var DeliveryService = class {
+  constructor(registry, instanceId, sessionQuery) {
+    this.registry = registry;
+    this.instanceId = instanceId;
+    this.sessionQuery = sessionQuery;
+  }
+  registry;
+  instanceId;
+  sessionQuery;
+  pendingAcks = /* @__PURE__ */ new Map();
+  status() {
+    const active = this.registry.activeWritable();
+    return {
+      ok: true,
+      protocol: PROTOCOL_VERSION,
+      instanceId: this.instanceId,
+      target: active === void 0 ? null : this.registry.summary(active),
+      pageCount: this.registry.liveCount()
+    };
+  }
+  async context() {
+    const chosen = this.registry.pickTarget();
+    if ("error" in chosen) {
+      return {
+        ok: false,
+        protocol: PROTOCOL_VERSION,
+        instanceId: this.instanceId,
+        reason: chosen.error
+      };
+    }
+    const conn = chosen.conn;
+    let cwd = null;
+    const query = this.sessionQuery();
+    if (conn.sessionId !== null && query !== void 0) {
+      try {
+        const records = await query.filterSessions([{ kind: "id", values: [conn.sessionId] }]);
+        const header = records[0]?.header;
+        if (header !== void 0 && typeof header.cwd === "string") cwd = header.cwd;
+      } catch {
+        cwd = null;
+      }
+    }
+    return {
+      ok: true,
+      protocol: PROTOCOL_VERSION,
+      instanceId: this.instanceId,
+      target: this.registry.summary(conn),
+      cwd
+    };
+  }
+  async push(request) {
+    if (request.instanceId !== void 0 && request.instanceId !== "" && request.instanceId !== this.instanceId) {
+      return {
+        ok: false,
+        protocol: PROTOCOL_VERSION,
+        delivered: false,
+        reason: "wrong-instance",
+        instanceId: this.instanceId
+      };
+    }
+    const chosen = this.registry.pickTarget();
+    if ("error" in chosen) {
+      return {
+        ok: false,
+        protocol: PROTOCOL_VERSION,
+        delivered: false,
+        reason: chosen.error,
+        instanceId: this.instanceId
+      };
+    }
+    const conn = chosen.conn;
+    if (!conn.writable) {
+      return {
+        ok: false,
+        protocol: PROTOCOL_VERSION,
+        delivered: false,
+        reason: "not-writable",
+        instanceId: this.instanceId,
+        tabId: conn.tabId,
+        label: conn.label
+      };
+    }
+    const outcome = await this.pushToPage(conn, request.nonce, request.text);
+    if (outcome.ok) {
+      return {
+        ok: true,
+        protocol: PROTOCOL_VERSION,
+        delivered: true,
+        nonce: request.nonce,
+        instanceId: this.instanceId,
+        tabId: conn.tabId,
+        label: conn.label,
+        sessionId: conn.sessionId
+      };
+    }
+    return {
+      ok: false,
+      protocol: PROTOCOL_VERSION,
+      delivered: false,
+      reason: outcome.reason ?? "unknown",
+      instanceId: this.instanceId,
+      tabId: conn.tabId,
+      label: conn.label
+    };
+  }
+  pushToPage(conn, nonce, text) {
+    return new Promise((resolve) => {
+      let timer;
+      let settled = false;
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        this.pendingAcks.delete(nonce);
+        if (timer !== void 0) clearTimeout(timer);
+        resolve(outcome);
+      };
+      timer = setTimeout(() => finish({ ok: false, delivered: false, reason: "no-ack" }), ACK_TIMEOUT_MS);
+      this.pendingAcks.set(nonce, { finish, tabId: conn.tabId });
+      try {
+        conn.res.write(`event: item
+data: ${JSON.stringify({ nonce, text, ts: Date.now() })}
+
+`);
+      } catch {
+        finish({ ok: false, delivered: false, reason: "no-page" });
+      }
+    });
+  }
+  ack(request) {
+    const pending = this.pendingAcks.get(request.nonce);
+    if (pending === void 0) return;
+    if (request.ok) {
+      pending.finish({ ok: true, delivered: true });
+      return;
+    }
+    const reason = request.reason !== void 0 && isBridgeReason(request.reason) ? request.reason : "insert-failed";
+    pending.finish({ ok: false, delivered: false, reason });
+  }
+  dispose() {
+    for (const pending of this.pendingAcks.values()) {
+      pending.finish({ ok: false, delivered: false, reason: "disposed" });
+    }
+    this.pendingAcks.clear();
+  }
+};
+
+// src/host/http.ts
+import crypto from "node:crypto";
+function sendJson(res, status, payload) {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  try {
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(body.length),
+      "Cache-Control": "no-store"
+    });
+    res.end(body);
+  } catch {
+  }
+}
+function sendError(res, status, error, instanceId) {
+  sendJson(res, status, {
+    ok: false,
+    protocol: PROTOCOL_VERSION,
+    error,
+    ...instanceId === void 0 ? {} : { instanceId }
+  });
+}
+function methodIs(req, method) {
+  return req.method === method;
+}
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    req.on("data", (chunk) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
         return;
-    }
-    // Non-optional alias so nested helpers type-check on older TS narrowing rules.
-    const webServer = resolved;
-    /**
-     * The optional session query service, resolved per request: it is not a
-     * hard dependency, so it may appear after this row is applied.
-     */
-    function sessionQueryService() {
-        return ctx.get('sessionQuery');
-    }
-    const token = crypto.randomBytes(24).toString('hex');
-    const instanceId = crypto.randomUUID();
-    const edition = detectEdition(config);
-    const profile = detectProfile();
-    const startedAt = Date.now();
-    const connections = new Map();
-    const pendingAcks = new Map();
-    // Overridable so a test run can never clobber a live instance's discovery file.
-    const legacyFile = config?.bridgeFile
-        ?? process.env.DSH_ADD_TO_TERMINAL_BRIDGE_FILE
-        ?? path.join(os.tmpdir(), 'dsh-add-to-terminal', 'bridge.json');
-    const discoveryRoot = path.dirname(legacyFile);
-    const instancesDir = path.join(discoveryRoot, 'instances');
-    const instanceFile = path.join(instancesDir, `${instanceId}.json`);
-    let pingTimer = null;
-    let discoveryTimer = null;
-    let discoveryRetry = null;
-    let published = false;
-    let stopped = false;
-    // ------------------------------------------------------------- helpers --
-    function sendJson(res, status, payload) {
-        const body = Buffer.from(JSON.stringify(payload), 'utf8');
-        try {
-            res.writeHead(status, {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Content-Length': String(body.length),
-                'Cache-Control': 'no-store',
-            });
-            res.end(body);
+      }
+      chunks.push(chunk);
+    });
+    req.on("error", () => finish({ ok: false, status: 400, error: "bad-body" }));
+    req.on("end", () => {
+      if (tooLarge) {
+        finish({ ok: false, status: 413, error: "body-too-large" });
+        return;
+      }
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (text.trim() === "") {
+        finish({ ok: true, body: {} });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          finish({ ok: false, status: 400, error: "bad-body" });
+          return;
         }
-        catch {
-            /* socket already gone */
-        }
-    }
-    function readJsonBody(req) {
-        return new Promise((resolve) => {
-            const chunks = [];
-            let size = 0;
-            let settled = false;
-            const finish = (value) => {
-                if (settled)
-                    return;
-                settled = true;
-                resolve(value);
-            };
-            req.on('data', (chunk) => {
-                size += chunk.length;
-                if (size > MAX_BODY_BYTES) {
-                    finish(undefined);
-                    req.destroy();
-                    return;
-                }
-                chunks.push(chunk);
-            });
-            req.on('error', () => finish(undefined));
-            req.on('end', () => {
-                const text = Buffer.concat(chunks).toString('utf8');
-                if (text.trim() === '')
-                    return finish({});
-                try {
-                    const parsed = JSON.parse(text);
-                    finish(parsed !== null && typeof parsed === 'object' ? parsed : undefined);
-                }
-                catch {
-                    finish(undefined);
-                }
-            });
-        });
-    }
-    /** Page-facing endpoints accept only same-origin (or origin-less) requests. */
-    function sameOrigin(req) {
-        const origin = req.headers.origin;
-        if (origin === undefined || origin === '')
-            return true;
-        try {
-            return new URL(origin).host === req.headers.host;
-        }
-        catch {
-            return false;
-        }
-    }
-    /** Extension-facing endpoints: bearer token and never a browser Origin. */
-    function fromExtension(req) {
-        if (req.headers.origin !== undefined)
-            return false;
-        const presented = req.headers[TOKEN_HEADER];
-        if (typeof presented !== 'string' || presented.length !== token.length)
-            return false;
-        try {
-            return crypto.timingSafeEqual(Buffer.from(presented, 'utf8'), Buffer.from(token, 'utf8'));
-        }
-        catch {
-            return false;
-        }
-    }
-    function queryOf(req) {
-        return new URL(req.url ?? '/', 'http://localhost').searchParams;
-    }
-    function textOf(value, max) {
-        return typeof value === 'string' ? value.slice(0, max) : '';
-    }
-    function asEdition(value) {
-        return value === 'desktop' || value === 'web' || value === 'cli' || value === 'unknown' ? value : undefined;
-    }
-    // -------------------------------------------------------- registry -------
-    function liveConnections() {
-        const list = [];
-        for (const conn of connections.values()) {
-            if (!conn.closed)
-                list.push(conn);
-        }
-        return list;
-    }
-    function targetSummary(conn) {
-        return {
-            tabId: conn.tabId,
-            label: conn.label,
-            writable: conn.writable,
-            sessionId: conn.sessionId,
-            edition: conn.edition,
-            client: conn.client,
-            stage: conn.stage,
-            note: conn.note,
-            focused: conn.focused,
-            connectedAt: conn.connectedAt,
-            lastFocusAt: conn.lastFocusAt,
-        };
-    }
-    function identity() {
-        return {
-            bridge: 'dsh-add-to-terminal',
-            schema: SCHEMA,
-            instanceId,
-            edition,
-            ...(profile === undefined ? {} : { profile }),
-            ...(config?.label === undefined || config.label === '' ? {} : { label: config.label }),
-            pid: process.pid,
-            pluginVersion: PLUGIN_VERSION,
-            route: ROUTE,
-            time: Date.now(),
-        };
-    }
-    function handlePing(req, res) {
-        if (req.method !== 'GET')
-            return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
-        sendJson(res, 200, { ok: true, ...identity() });
-    }
-    function handleStream(req, res) {
-        if (req.method !== 'GET')
-            return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
-        if (!sameOrigin(req))
-            return sendJson(res, 403, { ok: false, error: 'cross-origin' });
-        const tabId = textOf(queryOf(req).get('tabId'), 64);
-        if (tabId === '')
-            return sendJson(res, 400, { ok: false, error: 'tabId-required' });
-        res.writeHead(200, {
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-            Connection: 'keep-alive',
-            'X-Accel-Buffering': 'no',
-        });
-        if (typeof res.flushHeaders === 'function')
-            res.flushHeaders();
-        if (typeof req.socket?.setTimeout === 'function')
-            req.socket.setTimeout(0);
-        // A reload reconnects with the same tabId; retire the stale socket.
-        const previous = connections.get(tabId);
-        if (previous !== undefined && previous.res !== res) {
-            previous.closed = true;
-            connections.delete(tabId);
-            try {
-                previous.res.end();
-            }
-            catch {
-                /* already closed */
-            }
-        }
-        const conn = {
-            tabId,
-            res,
-            label: 'DSH 页面',
-            writable: false,
-            sessionId: null,
-            edition,
-            client: null,
-            stage: null,
-            note: null,
-            focused: false,
-            connectedAt: Date.now(),
-            lastFocusAt: 0,
-            closed: false,
-        };
-        connections.set(tabId, conn);
-        const cleanup = () => {
-            if (conn.closed)
-                return;
-            conn.closed = true;
-            if (connections.get(tabId) === conn)
-                connections.delete(tabId);
-            try {
-                res.end();
-            }
-            catch {
-                /* already closed */
-            }
-        };
-        req.on('close', cleanup);
-        res.on('close', cleanup);
-        res.on('error', cleanup);
-        // A page reaching us is proof the bridge is reachable: make sure the
-        // extension can find it too.
-        ensureDiscovery();
-        try {
-            res.write(`event: hello\ndata: ${JSON.stringify({ tabId, route: ROUTE, instanceId, edition })}\n\n`);
-        }
-        catch {
-            cleanup();
-        }
-        return undefined;
-    }
-    async function handlePresent(req, res) {
-        if (req.method !== 'POST')
-            return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
-        if (!sameOrigin(req))
-            return sendJson(res, 403, { ok: false, error: 'cross-origin' });
-        const body = await readJsonBody(req);
-        if (body === undefined)
-            return sendJson(res, 400, { ok: false, error: 'bad-body' });
-        const tabId = textOf(body.tabId, 64);
-        const conn = connections.get(tabId);
-        if (conn === undefined || conn.closed)
-            return sendJson(res, 404, { ok: false, error: 'unknown-tab' });
-        if (typeof body.label === 'string' && body.label.trim() !== '')
-            conn.label = body.label.trim().slice(0, 160);
-        if (typeof body.writable === 'boolean')
-            conn.writable = body.writable;
-        if (body.sessionId === null || typeof body.sessionId === 'string')
-            conn.sessionId = body.sessionId;
-        const reportedEdition = asEdition(body.edition);
-        if (reportedEdition !== undefined)
-            conn.edition = reportedEdition;
-        if (typeof body.client === 'string')
-            conn.client = body.client.slice(0, 40);
-        if (typeof body.stage === 'string')
-            conn.stage = body.stage.slice(0, 40);
-        if (typeof body.note === 'string')
-            conn.note = body.note.slice(0, 280);
-        else if (body.note === null)
-            conn.note = null;
-        if (typeof body.focused === 'boolean') {
-            conn.focused = body.focused;
-            if (body.focused)
-                conn.lastFocusAt = Date.now();
-        }
-        return sendJson(res, 200, { ok: true });
-    }
-    function handleTargets(req, res) {
-        if (req.method !== 'GET')
-            return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
-        if (!fromExtension(req))
-            return sendJson(res, 401, { ok: false, error: 'unauthorized' });
-        return sendJson(res, 200, {
-            ok: true,
-            route: ROUTE,
-            bridge: { instanceId, edition, ...(profile === undefined ? {} : { profile }), pluginVersion: PLUGIN_VERSION },
-            targets: liveConnections().map(targetSummary),
-            now: Date.now(),
-        });
-    }
-    async function handleContext(req, res) {
-        if (req.method !== 'GET')
-            return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
-        if (!fromExtension(req))
-            return sendJson(res, 401, { ok: false, error: 'unauthorized' });
-        const tabId = textOf(queryOf(req).get('tabId'), 64);
-        const conn = connections.get(tabId);
-        if (conn === undefined || conn.closed)
-            return sendJson(res, 404, { ok: false, error: 'not-connected' });
-        let cwd = null;
-        const sessionQuery = sessionQueryService();
-        if (conn.sessionId !== null && sessionQuery !== undefined) {
-            try {
-                const records = await sessionQuery.filterSessions([{ kind: 'id', values: [conn.sessionId] }]);
-                const header = records[0]?.header;
-                if (header !== undefined && typeof header.cwd === 'string')
-                    cwd = header.cwd;
-            }
-            catch {
-                cwd = null;
-            }
-        }
-        return sendJson(res, 200, { ok: true, tabId: conn.tabId, sessionId: conn.sessionId, cwd });
-    }
-    /**
-     * Pick the page a push goes to. An exact tabId wins; otherwise a lone page
-     * is used, and with several candidates the most recently focused writable one.
-     */
-    function chooseTarget(tabId) {
-        const list = liveConnections();
-        if (tabId !== '' && tabId !== 'auto') {
-            const conn = connections.get(tabId);
-            if (conn === undefined || conn.closed)
-                return { error: 'not-connected' };
-            return { conn };
-        }
-        const writable = list.filter((conn) => conn.writable);
-        if (writable.length === 1)
-            return { conn: writable[0] };
-        if (writable.length > 1) {
-            const sorted = writable
-                .slice()
-                .sort((a, b) => (b.lastFocusAt - a.lastFocusAt) || (b.connectedAt - a.connectedAt));
-            return { conn: sorted[0] };
-        }
-        if (list.length === 1)
-            return { conn: list[0] };
-        if (list.length === 0)
-            return { error: 'no-page' };
-        return { error: 'no-writable-page' };
-    }
-    function pushToPage(conn, nonce, text) {
-        return new Promise((resolve) => {
-            let timer = null;
-            let settled = false;
-            const finish = (payload) => {
-                if (settled)
-                    return;
-                settled = true;
-                pendingAcks.delete(nonce);
-                if (timer !== null)
-                    clearTimeout(timer);
-                resolve(payload);
-            };
-            timer = setTimeout(() => finish({ ok: false, delivered: false, reason: 'no-ack' }), ACK_TIMEOUT_MS);
-            pendingAcks.set(nonce, { finish, tabId: conn.tabId });
-            try {
-                const item = { nonce, text, ts: Date.now() };
-                conn.res.write(`event: item\ndata: ${JSON.stringify(item)}\n\n`);
-            }
-            catch {
-                finish({ ok: false, delivered: false, reason: 'not-connected' });
-            }
-        });
-    }
-    async function handlePush(req, res) {
-        if (req.method !== 'POST')
-            return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
-        if (!fromExtension(req))
-            return sendJson(res, 401, { ok: false, error: 'unauthorized' });
-        const body = await readJsonBody(req);
-        if (body === undefined)
-            return sendJson(res, 400, { ok: false, error: 'bad-body' });
-        // The extension routes a target to the bridge that reported it; a
-        // mismatched instance means its target list is stale.
-        const requestedInstance = textOf(body.instanceId, 64);
-        if (requestedInstance !== '' && requestedInstance !== instanceId) {
-            return sendJson(res, 200, {
-                ok: false,
-                delivered: false,
-                reason: 'wrong-instance',
-                instanceId,
-                targets: liveConnections().map(targetSummary),
-            });
-        }
-        const text = typeof body.text === 'string' ? body.text : '';
-        if (text.trim() === '')
-            return sendJson(res, 400, { ok: false, error: 'empty-text' });
-        if (text.length > MAX_TEXT_CHARS)
-            return sendJson(res, 413, { ok: false, error: 'text-too-long' });
-        const nonce = typeof body.nonce === 'string' && body.nonce !== '' ? body.nonce.slice(0, 80) : crypto.randomUUID();
-        const requested = typeof body.tabId === 'string' ? body.tabId.slice(0, 64) : 'auto';
-        const chosen = chooseTarget(requested);
-        if ('error' in chosen) {
-            return sendJson(res, 200, { ok: false, delivered: false, reason: chosen.error, targets: liveConnections().map(targetSummary) });
-        }
-        const conn = chosen.conn;
-        if (!conn.writable) {
-            return sendJson(res, 200, { ok: false, delivered: false, reason: 'not-writable', tabId: conn.tabId, label: conn.label });
-        }
-        const outcome = await pushToPage(conn, nonce, text);
-        return sendJson(res, 200, { ...outcome, tabId: conn.tabId, label: conn.label, sessionId: conn.sessionId, instanceId });
-    }
-    async function handleAck(req, res) {
-        if (req.method !== 'POST')
-            return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
-        if (!sameOrigin(req))
-            return sendJson(res, 403, { ok: false, error: 'cross-origin' });
-        const body = await readJsonBody(req);
-        if (body === undefined)
-            return sendJson(res, 400, { ok: false, error: 'bad-body' });
-        const nonce = typeof body.nonce === 'string' ? body.nonce : '';
-        const entry = pendingAcks.get(nonce);
-        if (entry !== undefined) {
-            const ok = body.ok !== false;
-            entry.finish({
-                ok,
-                delivered: ok,
-                reason: ok ? undefined : (typeof body.reason === 'string' ? body.reason : 'insert-failed'),
-            });
-        }
-        return sendJson(res, 200, { ok: true });
-    }
-    function route(handler) {
-        return (req, res) => {
-            void Promise.resolve()
-                .then(() => handler(req, res))
-                .catch((error) => {
-                const message = error instanceof Error ? error.message : String(error);
-                if (!res.headersSent)
-                    sendJson(res, 400, { ok: false, error: message });
-                else {
-                    try {
-                        res.end();
-                    }
-                    catch {
-                        /* socket gone */
-                    }
-                }
-            });
-        };
-    }
-    // ------------------------------------------------------ discovery -------
-    function discoveryPayload() {
-        const port = Number(webServer.port ?? 0);
-        const host = webServer.host === '0.0.0.0' ? '127.0.0.1' : (webServer.host ?? '127.0.0.1');
-        return {
-            schema: SCHEMA,
-            instanceId,
-            edition,
-            ...(profile === undefined ? {} : { profile }),
-            ...(config?.label === undefined || config.label === '' ? {} : { label: config.label }),
-            url: `http://${host}:${port}`,
-            port,
-            host,
-            token,
-            route: ROUTE,
-            pid: process.pid,
-            startedAt,
-            updatedAt: Date.now(),
-            pluginVersion: PLUGIN_VERSION,
-        };
-    }
-    /** Write JSON through a private temp file so a reader never sees a half-written bridge. */
-    function writeJsonAtomic(file, payload) {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        const temp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-        try {
-            fs.writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-            fs.renameSync(temp, file);
-            try {
-                fs.chmodSync(file, 0o600);
-            }
-            catch {
-                /* best effort (Windows) */
-            }
-        }
-        catch (error) {
-            try {
-                fs.rmSync(temp, { force: true });
-            }
-            catch {
-                /* best effort */
-            }
-            throw error;
-        }
-    }
-    /** Who owns the legacy discovery file right now, if anyone. */
-    function legacyOwner() {
-        try {
-            const parsed = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
-            return typeof parsed.token === 'string' ? parsed.token : undefined;
-        }
-        catch {
-            return undefined;
-        }
-    }
-    /**
-     * Publish this instance. The per-instance file is always ours; the legacy
-     * file is written only when nobody else owns it, so a live reload can have
-     * two instances briefly alive without the older one stealing the rendezvous
-     * older extension versions rely on.
-     */
-    function writeDiscovery(attempt = 0) {
-        if (stopped)
-            return;
-        const port = Number(webServer.port ?? 0);
-        if (!Number.isFinite(port) || port === 0) {
-            if (attempt < 40)
-                discoveryRetry = setTimeout(() => writeDiscovery(attempt + 1), 250);
-            return;
-        }
-        const payload = discoveryPayload();
-        try {
-            writeJsonAtomic(instanceFile, payload);
-            if (legacyOwner() === undefined || legacyOwner() === token)
-                writeJsonAtomic(legacyFile, payload);
-            if (!published) {
-                published = true;
-                const where = profile === undefined ? edition : `${edition}/${profile}`;
-                console.log(`[dsh-add-to-terminal] bridge ready at ${String(payload.url)}${ROUTE} (${where}, discovery: ${instanceFile})`);
-            }
-        }
-        catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            console.warn(`[dsh-add-to-terminal] could not publish discovery in ${discoveryRoot}: ${message}`);
-        }
-    }
-    /**
-     * Republish when a file is missing or unreadable. Also the 30 s self-heal:
-     * a temp cleanup (or a lost race) must not disable the bridge for good.
-     */
-    function ensureDiscovery() {
-        if (stopped)
-            return;
-        writeDiscovery();
-    }
-    /** Remove a stale instance file left behind by a crashed host. */
-    function pruneInstances() {
-        try {
-            for (const entry of fs.readdirSync(instancesDir)) {
-                if (!entry.endsWith('.json'))
-                    continue;
-                const file = path.join(instancesDir, entry);
-                if (file === instanceFile)
-                    continue;
-                try {
-                    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-                    const pid = Number(parsed.pid);
-                    const updatedAt = Number(parsed.updatedAt);
-                    if (isPidAlive(pid))
-                        continue;
-                    if (Number.isFinite(updatedAt) && Date.now() - updatedAt < STALE_INSTANCE_MS)
-                        continue;
-                    fs.rmSync(file, { force: true });
-                }
-                catch {
-                    /* unreadable: leave it for the extension to ignore */
-                }
-            }
-        }
-        catch {
-            /* no directory yet */
-        }
-    }
-    function removeDiscovery() {
-        // Same rule on the way out: a newer instance's legacy file stays.
-        try {
-            fs.rmSync(instanceFile, { force: true });
-        }
-        catch {
-            /* best effort */
-        }
-        if (legacyOwner() !== token)
-            return;
-        try {
-            fs.rmSync(legacyFile, { force: true });
-        }
-        catch {
-            /* best effort */
-        }
-    }
-    const routeDisposers = [
-        webServer.register({ kind: 'exact', path: `${ROUTE}/ping`, handler: route(handlePing) }),
-        webServer.register({ kind: 'exact', path: `${ROUTE}/stream`, handler: route(handleStream) }),
-        webServer.register({ kind: 'exact', path: `${ROUTE}/present`, handler: route(handlePresent) }),
-        webServer.register({ kind: 'exact', path: `${ROUTE}/targets`, handler: route(handleTargets) }),
-        webServer.register({ kind: 'exact', path: `${ROUTE}/context`, handler: route(handleContext) }),
-        webServer.register({ kind: 'exact', path: `${ROUTE}/push`, handler: route(handlePush) }),
-        webServer.register({ kind: 'exact', path: `${ROUTE}/ack`, handler: route(handleAck) }),
-    ];
-    pingTimer = setInterval(() => {
-        for (const conn of liveConnections()) {
-            try {
-                conn.res.write(': ping\n\n');
-            }
-            catch {
-                conn.closed = true;
-                connections.delete(conn.tabId);
-                try {
-                    conn.res.end();
-                }
-                catch {
-                    /* socket gone */
-                }
-            }
-        }
-    }, SSE_PING_MS);
-    if (typeof pingTimer.unref === 'function')
-        pingTimer.unref();
-    discoveryTimer = setInterval(() => {
-        ensureDiscovery();
-    }, 30_000);
-    if (typeof discoveryTimer.unref === 'function')
-        discoveryTimer.unref();
-    pruneInstances();
-    writeDiscovery();
-    ctx.effect(() => () => {
-        stopped = true;
-        if (pingTimer !== null)
-            clearInterval(pingTimer);
-        if (discoveryTimer !== null)
-            clearInterval(discoveryTimer);
-        if (discoveryRetry !== null)
-            clearTimeout(discoveryRetry);
-        for (const entry of pendingAcks.values())
-            entry.finish({ ok: false, delivered: false, reason: 'disposed' });
-        pendingAcks.clear();
-        for (const conn of connections.values()) {
-            conn.closed = true;
-            try {
-                conn.res.end();
-            }
-            catch {
-                /* socket gone */
-            }
-        }
-        connections.clear();
-        for (const dispose of routeDisposers) {
-            try {
-                dispose();
-            }
-            catch {
-                /* already removed */
-            }
-        }
-        removeDiscovery();
-    }, 'dsh-add-to-terminal: bridge routes');
+        finish({ ok: true, body: parsed });
+      } catch {
+        finish({ ok: false, status: 400, error: "bad-body" });
+      }
+    });
+  });
 }
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (origin === void 0 || origin === "") return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+function fromExtension(req, token) {
+  if (req.headers.origin !== void 0) return false;
+  const presented = req.headers[TOKEN_HEADER];
+  if (typeof presented !== "string" || presented.length !== token.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(presented, "utf8"), Buffer.from(token, "utf8"));
+  } catch {
+    return false;
+  }
+}
+function queryOf(req) {
+  return new URL(req.url ?? "/", "http://localhost").searchParams;
+}
+function route(handler) {
+  return (req, res) => {
+    void Promise.resolve().then(() => handler(req, res)).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!res.headersSent) sendJson(res, 400, { ok: false, protocol: PROTOCOL_VERSION, error: message });
+      else {
+        try {
+          res.end();
+        } catch {
+        }
+      }
+    });
+  };
+}
+function createRoutes(deps) {
+  const instanceId = () => deps.identity().instanceId;
+  const handleInfo = (req, res) => {
+    if (!methodIs(req, "GET")) return sendError(res, 405, "method-not-allowed");
+    if (!sameOrigin(req)) return sendError(res, 403, "cross-origin");
+    sendJson(res, 200, deps.identity());
+  };
+  const handleStatus = (req, res) => {
+    if (!methodIs(req, "GET")) return sendError(res, 405, "method-not-allowed");
+    if (!fromExtension(req, deps.token)) return sendError(res, 401, "unauthorized", instanceId());
+    sendJson(res, 200, deps.delivery.status());
+  };
+  const handleContext = async (req, res) => {
+    if (!methodIs(req, "GET")) return sendError(res, 405, "method-not-allowed");
+    if (!fromExtension(req, deps.token)) return sendError(res, 401, "unauthorized", instanceId());
+    sendJson(res, 200, await deps.delivery.context());
+  };
+  const handlePush = async (req, res) => {
+    if (!methodIs(req, "POST")) return sendError(res, 405, "method-not-allowed");
+    if (!fromExtension(req, deps.token)) return sendError(res, 401, "unauthorized", instanceId());
+    const body = await readJsonBody(req);
+    if (!body.ok) return sendError(res, body.status, body.error, instanceId());
+    const request = parsePushRequest(body.body);
+    if (request === void 0) return sendError(res, 400, "bad-request", instanceId());
+    if (request.text.trim() === "") return sendError(res, 400, "empty-text", instanceId());
+    if (request.text.length > MAX_TEXT_CHARS) return sendError(res, 413, "text-too-long", instanceId());
+    sendJson(res, 200, await deps.delivery.push(request));
+  };
+  const handleStream = (req, res) => {
+    if (!methodIs(req, "GET")) return sendError(res, 405, "method-not-allowed");
+    if (!sameOrigin(req)) return sendError(res, 403, "cross-origin");
+    const tabId = (queryOf(req).get("tabId") ?? "").slice(0, MAX_TAB_ID_CHARS);
+    if (tabId === "") return sendError(res, 400, "tabId-required", instanceId());
+    try {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no"
+      });
+      if (typeof res.flushHeaders === "function") res.flushHeaders();
+      if (typeof req.socket?.setTimeout === "function") req.socket.setTimeout(0);
+    } catch {
+      try {
+        res.end();
+      } catch {
+      }
+      return;
+    }
+    const conn = deps.registry.connect(tabId, req, res);
+    deps.ensureDiscovery();
+    try {
+      res.write(`event: hello
+data: ${JSON.stringify({
+        tabId,
+        route: BRIDGE_ROUTE,
+        instanceId: instanceId(),
+        edition: conn.edition,
+        protocol: PROTOCOL_VERSION
+      })}
+
+`);
+    } catch {
+      deps.registry.drop(conn);
+    }
+  };
+  const handlePresent = async (req, res) => {
+    if (!methodIs(req, "POST")) return sendError(res, 405, "method-not-allowed");
+    if (!sameOrigin(req)) return sendError(res, 403, "cross-origin");
+    const body = await readJsonBody(req);
+    if (!body.ok) return sendError(res, body.status, body.error, instanceId());
+    const request = parsePresentRequest(body.body);
+    if (request === void 0) return sendError(res, 400, "bad-request", instanceId());
+    if (deps.registry.present(request) === void 0) return sendError(res, 404, "unknown-tab", instanceId());
+    sendJson(res, 200, { ok: true, protocol: PROTOCOL_VERSION });
+  };
+  const handleAck = async (req, res) => {
+    if (!methodIs(req, "POST")) return sendError(res, 405, "method-not-allowed");
+    if (!sameOrigin(req)) return sendError(res, 403, "cross-origin");
+    const body = await readJsonBody(req);
+    if (!body.ok) return sendError(res, body.status, body.error, instanceId());
+    const request = parseAckRequest(body.body);
+    if (request === void 0) return sendError(res, 400, "bad-request", instanceId());
+    deps.delivery.ack(request);
+    sendJson(res, 200, { ok: true, protocol: PROTOCOL_VERSION });
+  };
+  return [
+    { kind: "exact", path: API_ROUTES.info, auth: "anonymous", handler: route(handleInfo) },
+    { kind: "exact", path: API_ROUTES.status, auth: "anonymous", handler: route(handleStatus) },
+    { kind: "exact", path: API_ROUTES.context, auth: "anonymous", handler: route(handleContext) },
+    { kind: "exact", path: API_ROUTES.push, auth: "anonymous", handler: route(handlePush) },
+    { kind: "exact", path: API_ROUTES.stream, auth: "required", handler: route(handleStream) },
+    { kind: "exact", path: API_ROUTES.present, auth: "required", handler: route(handlePresent) },
+    { kind: "exact", path: API_ROUTES.ack, auth: "required", handler: route(handleAck) }
+  ];
+}
+
+// src/host/discovery.ts
+import crypto2 from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+function urlHost(host) {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+function writeJsonAtomic(file, payload) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temporary = `${file}.tmp-${process.pid}-${crypto2.randomBytes(4).toString("hex")}`;
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}
+`, { encoding: "utf8", mode: 384 });
+    fs.renameSync(temporary, file);
+    try {
+      fs.chmodSync(file, 384);
+    } catch {
+    }
+  } catch (error) {
+    try {
+      fs.rmSync(temporary, { force: true });
+    } catch {
+    }
+    throw error;
+  }
+}
+function defaultDiscoveryRoot() {
+  return path.join(os.tmpdir(), "dsh-add-to-terminal");
+}
+var DiscoveryStore = class {
+  constructor(root, instanceId) {
+    this.instanceId = instanceId;
+    this.root = root;
+    this.instancesDirectory = path.join(root, "instances");
+    this.file = path.join(this.instancesDirectory, `${instanceId}.json`);
+  }
+  instanceId;
+  root;
+  instancesDirectory;
+  file;
+  buildPayload(identity, token, startedAt, webServer) {
+    const port = Number(webServer.port ?? 0);
+    const protocol = webServer.protocol === "https:" ? "https:" : "http:";
+    const host = webServer.host === "0.0.0.0" ? "127.0.0.1" : webServer.host ?? "127.0.0.1";
+    return {
+      schema: DISCOVERY_SCHEMA,
+      protocol: identity.protocol,
+      instanceId: this.instanceId,
+      edition: identity.edition,
+      ...identity.profile === void 0 ? {} : { profile: identity.profile },
+      ...identity.label === void 0 ? {} : { label: identity.label },
+      url: `${protocol}//${urlHost(host)}:${port}`,
+      port,
+      host,
+      token,
+      route: BRIDGE_ROUTE,
+      pid: process.pid,
+      startedAt,
+      updatedAt: Date.now(),
+      pluginVersion: identity.pluginVersion
+    };
+  }
+  publish(identity, token, startedAt, webServer) {
+    const payload = this.buildPayload(identity, token, startedAt, webServer);
+    writeJsonAtomic(this.file, payload);
+  }
+  /** Remove a crashed instance's file once its pid is gone and it is stale. */
+  prune() {
+    let names;
+    try {
+      names = fs.readdirSync(this.instancesDirectory).filter((name2) => name2.endsWith(".json"));
+    } catch {
+      return;
+    }
+    for (const name2 of names) {
+      const file = path.join(this.instancesDirectory, name2);
+      if (file === this.file) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        const pid = Number(parsed.pid);
+        const updatedAt = Number(parsed.updatedAt);
+        if (isPidAlive(pid)) continue;
+        if (Number.isFinite(updatedAt) && Date.now() - updatedAt < STALE_INSTANCE_MS) continue;
+        fs.rmSync(file, { force: true });
+      } catch {
+      }
+    }
+  }
+  remove() {
+    try {
+      fs.rmSync(this.file, { force: true });
+    } catch {
+    }
+  }
+};
+
+// src/host/identity.ts
+import * as path2 from "node:path";
+function detectEdition(config) {
+  if (config?.edition !== void 0) return config.edition;
+  const fromEnv = process.env.DSH_ADD_TO_TERMINAL_EDITION;
+  if (fromEnv === "desktop" || fromEnv === "web" || fromEnv === "cli" || fromEnv === "unknown") return fromEnv;
+  const entry = process.argv[1] ?? "";
+  if (/[\\/]dsh-desktop-host[\\/]lib[\\/]index\.js$/u.test(entry)) return "desktop";
+  if (typeof process.send === "function" && process.connected === true) return "desktop";
+  return "web";
+}
+function detectProfile() {
+  try {
+    const cwd = process.cwd();
+    return path2.basename(path2.dirname(cwd)) === "profiles" ? path2.basename(cwd) : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function createIdentity(input) {
+  return {
+    bridge: BRIDGE_NAME,
+    protocol: PROTOCOL_VERSION,
+    schema: DISCOVERY_SCHEMA,
+    instanceId: input.instanceId,
+    edition: input.edition,
+    ...input.profile === void 0 ? {} : { profile: input.profile },
+    ...input.label === void 0 || input.label === "" ? {} : { label: input.label },
+    pluginVersion: "0.4.0",
+    route: BRIDGE_ROUTE,
+    time: Date.now()
+  };
+}
+function infoResponse(identity) {
+  return { ...identity, ok: true, time: Date.now() };
+}
+
+// src/host/pageRegistry.ts
+function sortByFocus(a, b) {
+  return b.lastFocusAt - a.lastFocusAt || b.connectedAt - a.connectedAt;
+}
+var PageRegistry = class {
+  constructor(hostEdition) {
+    this.hostEdition = hostEdition;
+  }
+  hostEdition;
+  connections = /* @__PURE__ */ new Map();
+  /** Add a new stream; a reload with the same tabId retires the stale socket. */
+  connect(tabId, req, res, now = Date.now()) {
+    const previous = this.connections.get(tabId);
+    if (previous !== void 0 && previous.res !== res) {
+      previous.closed = true;
+      this.connections.delete(tabId);
+      try {
+        previous.res.end();
+      } catch {
+      }
+    }
+    const conn = {
+      tabId,
+      res,
+      label: "DSH \u9875\u9762",
+      writable: false,
+      sessionId: null,
+      edition: this.hostEdition,
+      client: null,
+      stage: null,
+      note: null,
+      focused: false,
+      connectedAt: now,
+      lastFocusAt: 0,
+      closed: false
+    };
+    this.connections.set(tabId, conn);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      conn.closed = true;
+      if (this.connections.get(tabId) === conn) this.connections.delete(tabId);
+      try {
+        res.end();
+      } catch {
+      }
+    };
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    res.on("error", cleanup);
+    return conn;
+  }
+  drop(conn) {
+    conn.closed = true;
+    if (this.connections.get(conn.tabId) === conn) this.connections.delete(conn.tabId);
+    try {
+      conn.res.end();
+    } catch {
+    }
+  }
+  liveConnections() {
+    const result = [];
+    for (const conn of this.connections.values()) {
+      if (!conn.closed) result.push(conn);
+    }
+    return result;
+  }
+  liveCount() {
+    return this.liveConnections().length;
+  }
+  find(tabId) {
+    const conn = this.connections.get(tabId);
+    return conn === void 0 || conn.closed ? void 0 : conn;
+  }
+  /** Apply a page's self-reported state. */
+  present(request) {
+    const conn = this.find(request.tabId);
+    if (conn === void 0) return void 0;
+    if (request.label !== void 0) conn.label = request.label;
+    if (request.writable !== void 0) conn.writable = request.writable;
+    if (request.sessionId !== void 0) conn.sessionId = request.sessionId;
+    if (request.edition !== void 0) conn.edition = request.edition;
+    if (request.client !== void 0) conn.client = request.client;
+    if (request.stage !== void 0) conn.stage = request.stage;
+    if (request.note !== void 0) conn.note = request.note;
+    if (request.focused !== void 0) {
+      conn.focused = request.focused;
+      if (request.focused) conn.lastFocusAt = Date.now();
+    }
+    return conn;
+  }
+  /** The only writable page, or the most recently focused one when several exist. */
+  activeWritable() {
+    const writable = this.liveConnections().filter((conn) => conn.writable);
+    if (writable.length === 0) return void 0;
+    writable.sort(sortByFocus);
+    return writable[0];
+  }
+  pickTarget() {
+    const live = this.liveConnections();
+    const writable = live.filter((conn) => conn.writable);
+    if (writable.length === 0) {
+      return { error: live.length === 0 ? "no-page" : "no-writable-page" };
+    }
+    writable.sort(sortByFocus);
+    return { conn: writable[0] };
+  }
+  summary(conn) {
+    return {
+      tabId: conn.tabId,
+      label: conn.label,
+      writable: conn.writable,
+      sessionId: conn.sessionId,
+      edition: conn.edition,
+      client: conn.client,
+      stage: conn.stage,
+      note: conn.note,
+      focused: conn.focused,
+      connectedAt: conn.connectedAt,
+      lastFocusAt: conn.lastFocusAt
+    };
+  }
+  pingAll(write) {
+    for (const conn of this.liveConnections()) {
+      try {
+        write(conn);
+      } catch {
+        this.drop(conn);
+      }
+    }
+  }
+  closeAll() {
+    for (const conn of this.connections.values()) {
+      conn.closed = true;
+      try {
+        conn.res.end();
+      } catch {
+      }
+    }
+    this.connections.clear();
+  }
+};
+
+// src/host/index.ts
+var name = BRIDGE_NAME;
+function apply(ctx, config) {
+  const webServer = ctx.get("webServer");
+  if (webServer === void 0) {
+    console.warn("[dsh-add-to-terminal] webServer service unavailable; bridge disabled");
+    return;
+  }
+  const token = crypto3.randomBytes(24).toString("hex");
+  const instanceId = crypto3.randomUUID();
+  const edition = detectEdition(config);
+  const profile = detectProfile();
+  const startedAt = Date.now();
+  const identityInput = {
+    instanceId,
+    edition,
+    ...profile === void 0 ? {} : { profile },
+    ...config?.label === void 0 || config.label === "" ? {} : { label: config.label }
+  };
+  const makeIdentity = () => createIdentity(identityInput);
+  const info = () => infoResponse(makeIdentity());
+  const registry = new PageRegistry(edition);
+  const delivery = new DeliveryService(
+    registry,
+    instanceId,
+    () => ctx.get("sessionQuery")
+  );
+  const root = config?.discoveryRoot ?? process.env.DSH_ADD_TO_TERMINAL_DISCOVERY_ROOT ?? defaultDiscoveryRoot();
+  const discovery = new DiscoveryStore(root, instanceId);
+  let stopped = false;
+  let published = false;
+  let discoveryRetryTimer;
+  let pingTimer;
+  let discoveryTimer;
+  const publishDiscovery = (attempt = 0) => {
+    if (stopped) return;
+    const port = Number(webServer.port ?? 0);
+    if (!Number.isFinite(port) || port <= 0) {
+      if (attempt < 40) {
+        discoveryRetryTimer = setTimeout(() => publishDiscovery(attempt + 1), 250);
+      }
+      return;
+    }
+    try {
+      discovery.publish(makeIdentity(), token, startedAt, webServer);
+      if (!published) {
+        published = true;
+        const where = profile === void 0 ? edition : `${edition}/${profile}`;
+        console.log(`[dsh-add-to-terminal] bridge ready at ${webServer.protocol ?? "http:"}//${webServer.host ?? "127.0.0.1"}:${port} (${where})`);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[dsh-add-to-terminal] could not publish discovery in ${root}: ${message}`);
+    }
+  };
+  const routes = createRoutes({
+    identity: info,
+    token,
+    registry,
+    delivery,
+    ensureDiscovery: () => publishDiscovery()
+  });
+  const routeDisposers = routes.map((route2) => webServer.register(route2));
+  pingTimer = setInterval(() => {
+    registry.pingAll((conn) => {
+      conn.res.write(": ping\n\n");
+    });
+  }, SSE_PING_MS);
+  if (typeof pingTimer.unref === "function") pingTimer.unref();
+  discoveryTimer = setInterval(() => publishDiscovery(), DISCOVERY_REFRESH_MS);
+  if (typeof discoveryTimer.unref === "function") discoveryTimer.unref();
+  discovery.prune();
+  publishDiscovery();
+  ctx.effect(() => () => {
+    stopped = true;
+    if (pingTimer !== void 0) clearInterval(pingTimer);
+    if (discoveryTimer !== void 0) clearInterval(discoveryTimer);
+    if (discoveryRetryTimer !== void 0) clearTimeout(discoveryRetryTimer);
+    delivery.dispose();
+    registry.closeAll();
+    for (const dispose of routeDisposers) {
+      try {
+        dispose();
+      } catch {
+      }
+    }
+    discovery.remove();
+  }, "dsh-add-to-terminal: bridge routes");
+}
+export {
+  apply,
+  name
+};
+//# sourceMappingURL=host.js.map
