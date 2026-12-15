@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+### Patch Changes
+
+- baea16c: Fix DSH page state after system sleep/resume: bind each composer seat with a generation token, attach a monotonic revision to page reports, periodically reconcile the active page state, and make the Host ignore older reports that arrive late.
+
 ## 0.4.0 — Protocol v1 / DSH 0.3 auth / automatic target
 
 - **Explicit route admission**: DSH 0.3 requires `auth` on route registrations. Extension-facing `/v1/info`, `/v1/status`, `/v1/context` and `/v1/push` declare `anonymous` at the DSH layer and keep their own bridge-token/Origin checks; page-facing `/v1/stream`, `/v1/present` and `/v1/ack` require DSH authentication and same-origin. This fixes the 401 that previously looked like "no connected DSH page".
