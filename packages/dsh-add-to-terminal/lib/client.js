@@ -74,6 +74,7 @@
   var PROBE_MIN_MS = 3e3;
   var PROBE_MAX_MS = 6e4;
   var FLASH_MS = 6e3;
+  var PRESENT_INTERVAL_MS = 15e3;
   var BridgePageClient = class {
     constructor(options = {}) {
       __publicField(this, "tabId");
@@ -90,7 +91,10 @@
       __publicField(this, "titleObserver", null);
       __publicField(this, "flashTimer");
       __publicField(this, "probeTimer");
+      __publicField(this, "presentTimer");
       __publicField(this, "backoffMs", PROBE_MIN_MS);
+      __publicField(this, "bindingVersion", 0);
+      __publicField(this, "presentRevision", 0);
       __publicField(this, "stopped", false);
       __publicField(this, "onFocusChange", () => this.present());
       this.windowRef = options.window ?? window;
@@ -106,14 +110,19 @@
     start() {
       this.windowRef.addEventListener("focus", this.onFocusChange);
       this.windowRef.addEventListener("blur", this.onFocusChange);
+      this.windowRef.addEventListener("online", this.onFocusChange);
       this.documentRef.addEventListener("visibilitychange", this.onFocusChange);
       this.watchTitle();
+      this.presentTimer = setInterval(() => {
+        if (this.es !== null) this.present();
+      }, PRESENT_INTERVAL_MS);
       void this.probeAndConnect();
     }
     dispose() {
       this.stopped = true;
       this.windowRef.removeEventListener("focus", this.onFocusChange);
       this.windowRef.removeEventListener("blur", this.onFocusChange);
+      this.windowRef.removeEventListener("online", this.onFocusChange);
       this.documentRef.removeEventListener("visibilitychange", this.onFocusChange);
       this.titleObserver?.disconnect();
       this.titleObserver = null;
@@ -121,8 +130,11 @@
       this.flashTimer = void 0;
       if (this.probeTimer !== void 0) clearTimeout(this.probeTimer);
       this.probeTimer = void 0;
+      if (this.presentTimer !== void 0) clearInterval(this.presentTimer);
+      this.presentTimer = void 0;
       this.es?.close();
       this.es = null;
+      this.bindingVersion += 1;
       this.bound = null;
       this.processed.clear();
     }
@@ -142,21 +154,23 @@
       this.label = next;
       this.present();
     }
+    /**
+     * Bind this seat's composer and return a release function tied to this
+     * exact binding. A cleanup from an old/remounted seat therefore cannot
+     * clear a newer binding that happens to share the same sessionId.
+     */
     bindComposer(sessionId, inputActions) {
+      const binding = ++this.bindingVersion;
       this.bound = inputActions === void 0 ? null : { sessionId, inputActions };
       this.stageValue = inputActions === void 0 ? "seated-no-actions" : "seated";
       this.present();
-    }
-    unbindComposer(sessionId) {
-      if (this.bound !== null && this.bound.sessionId === sessionId) {
+      return () => {
+        if (this.bindingVersion !== binding) return;
+        this.bindingVersion += 1;
         this.bound = null;
         this.stageValue = "unseated";
         this.present();
-        return;
-      }
-      if (this.bound === null) {
-        this.stageValue = "unseated";
-      }
+      };
     }
     resolveTabId() {
       try {
@@ -182,8 +196,10 @@
       }
     }
     present() {
+      this.presentRevision = Math.max(Date.now(), this.presentRevision + 1);
       this.post(API_ROUTES.present, {
         tabId: this.tabId,
+        revision: this.presentRevision,
         label: this.label,
         writable: this.bound !== null,
         sessionId: this.bound === null ? null : this.bound.sessionId,
@@ -411,14 +427,15 @@ ${text}` : text;
         }
       }, [sessionLabel]);
       React.useEffect(() => {
+        let release;
         try {
-          client.bindComposer(sessionId, props.inputActions);
+          release = client.bindComposer(sessionId, props.inputActions);
         } catch (error) {
           client.note("bind effect", error);
         }
         return () => {
           try {
-            client.unbindComposer(sessionId);
+            release?.();
           } catch (error) {
             client.note("unbind effect", error);
           }
@@ -445,12 +462,13 @@ ${text}` : text;
           client.note("apply", new Error("ctx.slots is unavailable"));
         } else {
           const slots = ctx.slots;
+          const seat = createBridgeSeat(React, client);
           const injected = slots.inject(SLOT_KEY, () => {
             const active = client;
             active.setStage("slot-registered");
             return slots.register(
               { name: SLOT_KEY, id: SLOT_ID, order: SLOT_ORDER },
-              createBridgeSeat(React, active)
+              seat
             );
           });
           disposeSeat = typeof injected === "function" ? injected : void 0;

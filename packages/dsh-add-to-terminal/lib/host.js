@@ -48,6 +48,9 @@ function parsePresentRequest(raw) {
   if (!isRecord(raw) || !isNonEmptyString(raw.tabId)) return void 0;
   const tabId = raw.tabId.slice(0, MAX_TAB_ID_CHARS);
   const request = { tabId };
+  if (typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision >= 0) {
+    request.revision = raw.revision;
+  }
   if (typeof raw.label === "string" && raw.label.trim() !== "") request.label = raw.label.trim().slice(0, MAX_LABEL_CHARS);
   if (typeof raw.writable === "boolean") request.writable = raw.writable;
   if (raw.sessionId === null || typeof raw.sessionId === "string") request.sessionId = raw.sessionId;
@@ -604,6 +607,7 @@ var PageRegistry = class {
       focused: false,
       connectedAt: now,
       lastFocusAt: 0,
+      presentRevision: 0,
       closed: false
     };
     this.connections.set(tabId, conn);
@@ -649,6 +653,10 @@ var PageRegistry = class {
   present(request) {
     const conn = this.find(request.tabId);
     if (conn === void 0) return void 0;
+    if (request.revision !== void 0) {
+      if (request.revision < conn.presentRevision) return conn;
+      conn.presentRevision = request.revision;
+    }
     if (request.label !== void 0) conn.label = request.label;
     if (request.writable !== void 0) conn.writable = request.writable;
     if (request.sessionId !== void 0) conn.sessionId = request.sessionId;

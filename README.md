@@ -24,6 +24,7 @@ VS Code extension
 
 - The VS Code extension discovers running DSH instances from per-instance files under `<os.tmpdir()>/dsh-add-to-terminal/instances/`. DSH Desktop is preferred when more than one instance is live; `addToTerminal.dshUrl` / `addToTerminal.dshToken` can pin one explicitly.
 - There is **no page list, page picker, or remembered page**. The Host chooses the active writable page and the extension delivers automatically. In DSH Desktop the selected session's composer is the target; switching sessions switches the target without any extra UI.
+- Page-side connection/binding state is revisioned and periodically reconciled, so a long-lived SSE connection that survives sleep cannot leave the Host showing a stale "no input" state.
 - The status bar item shows whether the bridge is reachable and which DSH session would receive the next reference. Clicking it toggles a **global DSH delivery switch**: when off, the extension stops probing DSH and sends references to the terminal. The switch is stored in VS Code `globalState` (not per workspace), and it never shuts down DSH itself.
 - Extension-facing routes are explicitly declared `auth: 'anonymous'` at the DSH layer because they own a plugin capability token instead. Page-facing routes use DSH's normal required authentication and same-origin checks.
 - Discovery records use schema 3 and protocol version 1. Legacy `bridge.json` files are no longer written or read.

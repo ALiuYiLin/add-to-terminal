@@ -49,14 +49,15 @@ export function createBridgeSeat(React: ReactLike, client: BridgePageClient): (p
         }, [sessionLabel]);
 
         React.useEffect(() => {
+            let release: (() => void) | undefined;
             try {
-                client.bindComposer(sessionId, props.inputActions);
+                release = client.bindComposer(sessionId, props.inputActions);
             } catch (error) {
                 client.note('bind effect', error);
             }
             return () => {
                 try {
-                    client.unbindComposer(sessionId);
+                    release?.();
                 } catch (error) {
                     client.note('unbind effect', error);
                 }

@@ -228,6 +228,7 @@ async function main() {
     check('client: reports writable=false before a composer mounts', web.lastFetch('/v1/present')?.writable === false, web.lastFetch('/v1/present'));
     check('client: reports the web edition', web.lastFetch('/v1/present')?.edition === 'web', web.lastFetch('/v1/present'));
     check('client: falls back to the page title for its label', web.lastFetch('/v1/present')?.label === 'My Session', web.lastFetch('/v1/present'));
+    const unboundRevision = web.lastFetch('/v1/present')?.revision;
 
     // No implicit queue: an item received without a composer is refused now.
     stream.emit('item', { nonce: 'unbound-1', text: '@queued.ts:1', ts: Date.now() });
@@ -268,6 +269,10 @@ async function main() {
     check('client: session label is 工作区 · 标题', web.lastFetch('/v1/present')?.label === 'docs.10coding-demos · 线性代数讲义', web.lastFetch('/v1/present'));
     check('client: the label carries no browser name or tab id', !/Chrome|Edge|Firefox|Safari|Opera|#/u.test(web.lastFetch('/v1/present')?.label ?? ''), web.lastFetch('/v1/present')?.label);
     check('client: no queued write is replayed on mount', writes.length === 0, writes);
+    const boundPresent = web.lastFetch('/v1/present');
+    check('client: present carries a monotonic revision', Number.isSafeInteger(unboundRevision)
+        && Number.isSafeInteger(boundPresent?.revision)
+        && boundPresent.revision > unboundRevision, { unboundRevision, boundRevision: boundPresent?.revision });
 
     stream.emit('item', { nonce: 'n1', text: '@second.ts:2', ts: Date.now() });
     await tick();
@@ -340,6 +345,93 @@ async function main() {
     check('client: a dsh-app page opens its stream', desktopStream !== undefined, desktop.eventSources.length);
     check('client: reports the desktop edition on dsh-app://app', desktop.lastFetch('/v1/present')?.edition === 'desktop', desktop.lastFetch('/v1/present'));
     desktop.dispose();
+
+    // ------------------------------------------ overlapping seat lifetimes -
+    const overlap = createHarness({ title: 'Overlap Session' });
+    const overlapStream = await openConnected(overlap);
+    overlapStream.emit('hello', {
+        tabId: 'overlap1',
+        route: '/dsh-add-to-terminal',
+        instanceId: 'test-instance',
+        edition: 'web',
+        protocol: 1,
+    });
+    await tick();
+    const writesA = [];
+    const writesB = [];
+    const seatProps = (writes) => ({
+        sessionId: 's1',
+        inputActions: {
+            captureInsertion: () => ({ start: 0, end: 0 }),
+            insertText: (text) => {
+                writes.push(text);
+                return true;
+            },
+        },
+        useInput: (selector) => selector({ draft: '' }),
+        useSessions: (selector) => selector({ byId: {} }),
+    });
+    const unmountA = overlap.mountSeat(seatProps(writesA));
+    const unmountB = overlap.mountSeat(seatProps(writesB));
+    await tick();
+    const presentCountBeforeCleanup = overlap.countFetch('/v1/present');
+    unmountA();
+    await tick();
+    check('client: an old seat cleanup is ignored after a newer bind', overlap.countFetch('/v1/present') === presentCountBeforeCleanup
+        && overlap.lastFetch('/v1/present')?.writable === true, {
+        before: presentCountBeforeCleanup,
+        after: overlap.countFetch('/v1/present'),
+        present: overlap.lastFetch('/v1/present'),
+    });
+    overlapStream.emit('item', { nonce: 'overlap-n1', text: '@overlap.ts:1', ts: Date.now() });
+    await tick();
+    check('client: the newer seat remains the write target', writesB.length === 1
+        && writesA.length === 0
+        && overlap.lastFetch('/v1/ack')?.ok === true, { writesA, writesB });
+    unmountB();
+    overlap.dispose();
+
+    // ------------------------------------------------ periodic present ----
+    const originalSetInterval = global.setInterval;
+    const originalClearInterval = global.clearInterval;
+    const intervalHandles = [];
+    global.setInterval = (callback) => {
+        const handle = { callback, cleared: false };
+        intervalHandles.push(handle);
+        return handle;
+    };
+    global.clearInterval = (handle) => {
+        if (handle !== undefined && handle !== null) handle.cleared = true;
+    };
+    let periodic;
+    try {
+        periodic = createHarness({ title: 'Periodic Session' });
+        const periodicStream = await openConnected(periodic);
+        periodicStream.emit('hello', {
+            tabId: 'periodic',
+            route: '/dsh-add-to-terminal',
+            instanceId: 'test-instance',
+            edition: 'web',
+            protocol: 1,
+        });
+        await tick();
+        const handle = intervalHandles[intervalHandles.length - 1];
+        const beforeCount = periodic.countFetch('/v1/present');
+        const beforeRevision = periodic.lastFetch('/v1/present')?.revision;
+        await handle.callback();
+        await tick();
+        const afterCount = periodic.countFetch('/v1/present');
+        const afterRevision = periodic.lastFetch('/v1/present')?.revision;
+        check('client: a periodic present reconciles stale host state', afterCount === beforeCount + 1
+            && typeof afterRevision === 'number'
+            && afterRevision > beforeRevision, { beforeCount, afterCount, beforeRevision, afterRevision });
+        periodic.dispose();
+        check('client: dispose clears the periodic present interval', handle.cleared === true, handle);
+    } finally {
+        if (periodic !== undefined) periodic.dispose();
+        global.setInterval = originalSetInterval;
+        global.clearInterval = originalClearInterval;
+    }
 
     const failed = checks.filter((entry) => entry.ok !== true);
     console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);

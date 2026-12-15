@@ -19,12 +19,13 @@ export function createClientModule(React: ReactLike): ClientModule {
                 client.note('apply', new Error('ctx.slots is unavailable'));
             } else {
                 const slots = ctx.slots;
+                const seat = createBridgeSeat(React, client);
                 const injected = slots.inject(SLOT_KEY, () => {
                     const active = client as BridgePageClient;
                     active.setStage('slot-registered');
                     return slots.register(
                         { name: SLOT_KEY, id: SLOT_ID, order: SLOT_ORDER },
-                        createBridgeSeat(React, active),
+                        seat,
                     );
                 });
                 disposeSeat = typeof injected === 'function' ? injected as () => void : undefined;

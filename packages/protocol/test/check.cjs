@@ -41,6 +41,7 @@ assert.equal(protocol.isInfoResponse({ ...info, bridge: 'other' }), false);
 
 const present = protocol.parsePresentRequest({
     tabId: 'tab-1',
+    revision: 1700000000000,
     writable: true,
     edition: 'desktop',
     client: 'v1',
@@ -50,6 +51,7 @@ const present = protocol.parsePresentRequest({
 });
 assert.deepEqual(present, {
     tabId: 'tab-1',
+    revision: 1700000000000,
     writable: true,
     edition: 'desktop',
     client: 'v1',
@@ -58,6 +60,8 @@ assert.deepEqual(present, {
     focused: true,
 });
 assert.equal(protocol.parsePresentRequest({ writable: true }), undefined);
+assert.equal(protocol.parsePresentRequest({ tabId: 'tab-1', revision: -1 }).revision, undefined);
+assert.equal(protocol.parsePresentRequest({ tabId: 'tab-1', revision: 1.5 }).revision, undefined);
 
 assert.deepEqual(protocol.parseAckRequest({ nonce: 'n1', ok: true }), { nonce: 'n1', ok: true });
 assert.equal(protocol.parseAckRequest({ nonce: 'n1' }), undefined);
