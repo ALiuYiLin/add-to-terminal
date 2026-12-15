@@ -14,6 +14,7 @@ const MAX_PROCESSED = 100;
 const PROBE_MIN_MS = 3_000;
 const PROBE_MAX_MS = 60_000;
 const FLASH_MS = 6_000;
+const PRESENT_INTERVAL_MS = 15_000;
 
 export interface BridgePageClientOptions {
     window?: Window;
@@ -46,7 +47,10 @@ export class BridgePageClient {
     private titleObserver: MutationObserver | null = null;
     private flashTimer: ReturnType<typeof setTimeout> | undefined;
     private probeTimer: ReturnType<typeof setTimeout> | undefined;
+    private presentTimer: ReturnType<typeof setInterval> | undefined;
     private backoffMs = PROBE_MIN_MS;
+    private bindingVersion = 0;
+    private presentRevision = 0;
     private stopped = false;
 
     private readonly onFocusChange = (): void => this.present();
@@ -67,8 +71,15 @@ export class BridgePageClient {
     start(): void {
         this.windowRef.addEventListener('focus', this.onFocusChange);
         this.windowRef.addEventListener('blur', this.onFocusChange);
+        this.windowRef.addEventListener('online', this.onFocusChange);
         this.documentRef.addEventListener('visibilitychange', this.onFocusChange);
         this.watchTitle();
+        // Periodic reconciliation: a long-lived SSE connection survives system
+        // sleep, so without this the host would trust a possibly stale report
+        // until the page reloads.
+        this.presentTimer = setInterval(() => {
+            if (this.es !== null) this.present();
+        }, PRESENT_INTERVAL_MS);
         void this.probeAndConnect();
     }
 
@@ -76,6 +87,7 @@ export class BridgePageClient {
         this.stopped = true;
         this.windowRef.removeEventListener('focus', this.onFocusChange);
         this.windowRef.removeEventListener('blur', this.onFocusChange);
+        this.windowRef.removeEventListener('online', this.onFocusChange);
         this.documentRef.removeEventListener('visibilitychange', this.onFocusChange);
         this.titleObserver?.disconnect();
         this.titleObserver = null;
@@ -83,8 +95,11 @@ export class BridgePageClient {
         this.flashTimer = undefined;
         if (this.probeTimer !== undefined) clearTimeout(this.probeTimer);
         this.probeTimer = undefined;
+        if (this.presentTimer !== undefined) clearInterval(this.presentTimer);
+        this.presentTimer = undefined;
         this.es?.close();
         this.es = null;
+        this.bindingVersion += 1;
         this.bound = null;
         this.processed.clear();
     }
@@ -109,22 +124,23 @@ export class BridgePageClient {
         this.present();
     }
 
-    bindComposer(sessionId: string | null, inputActions: InputActionsLike | undefined): void {
+    /**
+     * Bind this seat's composer and return a release function tied to this
+     * exact binding. A cleanup from an old/remounted seat therefore cannot
+     * clear a newer binding that happens to share the same sessionId.
+     */
+    bindComposer(sessionId: string | null, inputActions: InputActionsLike | undefined): () => void {
+        const binding = ++this.bindingVersion;
         this.bound = inputActions === undefined ? null : { sessionId, inputActions };
         this.stageValue = inputActions === undefined ? 'seated-no-actions' : 'seated';
         this.present();
-    }
-
-    unbindComposer(sessionId: string | null): void {
-        if (this.bound !== null && this.bound.sessionId === sessionId) {
+        return () => {
+            if (this.bindingVersion !== binding) return;
+            this.bindingVersion += 1;
             this.bound = null;
             this.stageValue = 'unseated';
             this.present();
-            return;
-        }
-        if (this.bound === null) {
-            this.stageValue = 'unseated';
-        }
+        };
     }
 
     private resolveTabId(): string {
@@ -156,8 +172,10 @@ export class BridgePageClient {
     }
 
     private present(): void {
+        this.presentRevision = Math.max(Date.now(), this.presentRevision + 1);
         this.post(API_ROUTES.present, {
             tabId: this.tabId,
+            revision: this.presentRevision,
             label: this.label,
             writable: this.bound !== null,
             sessionId: this.bound === null ? null : this.bound.sessionId,

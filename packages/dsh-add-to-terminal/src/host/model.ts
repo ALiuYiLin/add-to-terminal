@@ -53,5 +53,7 @@ export interface Connection {
     focused: boolean;
     connectedAt: number;
     lastFocusAt: number;
+    /** Last accepted page-side present revision for this connection. */
+    presentRevision: number;
     closed: boolean;
 }

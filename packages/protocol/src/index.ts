@@ -159,6 +159,13 @@ export type PushResponse = PushSuccess | PushFailure;
 
 export interface PresentRequest {
     tabId: string;
+    /**
+     * Monotonically increasing page-side state version (currently a timestamp
+     * with a local monotonic guard). The Host accepts only non-decreasing
+     * versions so delayed reports from before sleep cannot overwrite a newer
+     * state. Optional for backward compatibility with older page clients.
+     */
+    revision?: number;
     label?: string;
     writable?: boolean;
     sessionId?: string | null;
@@ -316,6 +323,9 @@ export function parsePresentRequest(raw: unknown): PresentRequest | undefined {
     if (!isRecord(raw) || !isNonEmptyString(raw.tabId)) return undefined;
     const tabId = raw.tabId.slice(0, MAX_TAB_ID_CHARS);
     const request: PresentRequest = { tabId };
+    if (typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision >= 0) {
+        request.revision = raw.revision;
+    }
     if (typeof raw.label === 'string' && raw.label.trim() !== '') request.label = raw.label.trim().slice(0, MAX_LABEL_CHARS);
     if (typeof raw.writable === 'boolean') request.writable = raw.writable;
     if (raw.sessionId === null || typeof raw.sessionId === 'string') request.sessionId = raw.sessionId;

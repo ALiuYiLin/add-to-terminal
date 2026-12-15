@@ -36,6 +36,7 @@ export class PageRegistry {
             focused: false,
             connectedAt: now,
             lastFocusAt: 0,
+            presentRevision: 0,
             closed: false,
         };
         this.connections.set(tabId, conn);
@@ -81,6 +82,12 @@ export class PageRegistry {
     present(request: PresentRequest): Connection | undefined {
         const conn = this.find(request.tabId);
         if (conn === undefined) return undefined;
+        if (request.revision !== undefined) {
+            // A report generated before the machine slept can arrive after a
+            // newer report. Only non-decreasing page revisions may change state.
+            if (request.revision < conn.presentRevision) return conn;
+            conn.presentRevision = request.revision;
+        }
         if (request.label !== undefined) conn.label = request.label;
         if (request.writable !== undefined) conn.writable = request.writable;
         if (request.sessionId !== undefined) conn.sessionId = request.sessionId;

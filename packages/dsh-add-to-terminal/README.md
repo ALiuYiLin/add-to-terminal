@@ -82,6 +82,8 @@ VS Code 扩展
 - 投递按 `nonce` 幂等：页面会记录最近的写入结果，同一 `nonce` 重复投递不会重复写入，并重新回 ack。
 - 页面不维护待写入队列。composer 未挂载时返回 `no-composer`，Host 把失败交回扩展；扩展再按配置提示或回退终端。
 - 页面写入只调用输入框的 `captureInsertion` / `insertText`，绝不提交消息。
+- 页面绑定使用递增的 binding generation；旧 seat 的 cleanup 不会清掉新 seat 的绑定。每次 `present` 带单调递增的 revision，Host 忽略更旧的报告。
+- 页面每 15 秒做一次状态校准，并在 `online`、窗口 focus/blur、系统可见性变化时重新上报；局域网/待机恢复后不需要等待 SSE 重连。
 - Host 等待 ack 默认 2.5 秒；超时返回 `no-ack`，扩展将其视为**结果未知**，不自动重试到终端，避免重复。
 - 页面连接与 composer 生命周期分离；连接监督器由 `apply(ctx)` 创建，随插件卸载释放。Client 不再使用模块级可变全局状态。
 - SSE 只在 `/v1/info` 明确返回兼容桥接后才打开，失败按 3s→60s 退避；不会对着 SPA 兜底页热重连。

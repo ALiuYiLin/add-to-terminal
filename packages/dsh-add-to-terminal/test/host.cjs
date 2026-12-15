@@ -262,6 +262,23 @@ async function main() {
             && status.json?.target?.writable === true
             && status.json?.pageCount === 1, status.json);
 
+        await host.api('POST', API.present, {
+            tabId: 'tab-one',
+            revision: 200,
+            writable: true,
+            label: 'docs.10coding-demos · 线性代数讲义',
+            focused: true,
+        }, { cookie: true });
+        await host.api('POST', API.present, {
+            tabId: 'tab-one',
+            revision: 100,
+            writable: false,
+            label: 'stale report',
+        }, { cookie: true });
+        status = await host.api('GET', API.status, undefined, { token });
+        check('host: an older present revision cannot overwrite newer writable state', status.json?.target?.label === 'docs.10coding-demos · 线性代数讲义'
+            && status.json?.target?.writable === true, status.json);
+
         // ---------------------------------------------------- context -------
         host.state.sessionQuery = { async filterSessions() { return [{ header: { cwd: SESSION_CWD } }]; } };
         const context = await host.api('GET', API.context, undefined, { token });
