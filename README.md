@@ -72,9 +72,10 @@ Both surfaces use the same bundle. In DSH Desktop, select the session you want; 
 
 - Pull requests run **CI** (build, tests, lint, VSIX packaging).
 - Versioning and publishing run on `master` through **Changesets** and the **Release** workflow.
+- The **Version Packages** PR is created by a GitHub App, so CI runs without the manual workflow-approval prompt; GitHub auto-merge merges it after the required `verify` check passes.
 - `dsh-add-to-terminal` publishes to npm with **npm Trusted Publishing (OIDC)**.
 - `add-to-terminal` publishes to the VS Code Marketplace with **VS Code Marketplace Trusted Publishing (OIDC)** via `vsce publish --oidc`.
-- No `NPM_TOKEN` or `VSCE_PAT` secret is used. The one-time npm / Marketplace publisher policies, release flow, and required GitHub settings are documented in [`.changeset/README.md`](.changeset/README.md).
+- No `NPM_TOKEN` or `VSCE_PAT` secret is used. The release App uses `RELEASE_APP_CLIENT_ID` / `RELEASE_APP_PRIVATE_KEY`. The one-time npm / Marketplace publisher policies, GitHub App setup, release flow, and required GitHub settings are documented in [`.changeset/README.md`](.changeset/README.md).
 
 ## Development notes
 

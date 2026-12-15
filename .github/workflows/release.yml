@@ -13,6 +13,12 @@
 # Packages PR is merged, checks the Marketplace version, and publishes with
 # vsce --oidc when needed.
 #
+# The Version Packages PR is authored by a GitHub App installation token
+# (RELEASE_APP_CLIENT_ID / RELEASE_APP_PRIVATE_KEY), so its CI runs without
+# the manual "Approve and run workflows" gate that applies to PRs created by
+# github-actions[bot]. The version job then enables GitHub auto-merge. Keep the
+# CI check (`verify`) required on master so auto-merge waits for CI.
+#
 # Both trusted-publisher policies (npm and Marketplace) must name this
 # repository and workflow (release.yml); see .changeset/README.md. No
 # NPM_TOKEN or VSCE_PAT secret is used. If a trusted publisher uses an
@@ -73,8 +79,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
-      pull-requests: write
+      # The version PR is created and auto-merged with the release App token.
+      # Keep the default token read-only for checkout.
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -93,9 +100,31 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Create release app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          # The client ID is not a secret; the private key must be a secret.
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Must match the permissions granted to the installed GitHub App.
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Version packages
         id: version
         uses: changesets/action/version@v2
+        with:
+          # Not the default GITHUB_TOKEN: GitHub requires human approval to run
+          # workflows for github-actions[bot]-created PRs.
+          github-token: ${{ steps.app-token.outputs.token }}
+
+      - name: Enable auto-merge
+        if: steps.version.outputs.pr-number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.version.outputs.pr-number }}
+        run: gh pr merge "$PR_NUMBER" --auto --squash
 
   pack:
     name: Pack packages
