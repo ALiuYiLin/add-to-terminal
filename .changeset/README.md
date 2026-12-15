@@ -15,9 +15,10 @@ version and release two products:
    file under `.changeset/`.
 2. Push to `master` (directly or through a merged PR). The Release workflow
    opens or updates a **Version Packages** pull request containing version bumps
-   and `CHANGELOG.md` updates.
-3. Merge the Version Packages pull request. The next Release run publishes the
-   new versions:
+   and `CHANGELOG.md` updates. The PR is authored by the release GitHub App, so
+   its CI runs automatically, and the workflow enables auto-merge.
+3. Once the required CI check passes, GitHub auto-merges the Version Packages
+   pull request. The next Release run publishes the new versions:
    - `dsh-add-to-terminal` is packed, published to npm with OIDC, and tagged /
      released by the Changesets action.
    - `add-to-terminal` is published to the VS Code Marketplace with
@@ -45,16 +46,59 @@ pnpm vsix               # local VSIX only; publishing is handled by CI
 ```
 
 There is deliberately no NPM_TOKEN or VSCE_PAT path in this repository. Both
-registries are configured once for GitHub Actions OIDC.
+registries are configured once for GitHub Actions OIDC. The release App token
+is only used to create and merge the Version Packages PR.
 
 ## Repository settings
 
-- Repository **Settings → Actions → General → Workflow permissions**: allow
-  GitHub Actions to create and approve pull requests (the Version Packages PR).
+- Repository **Settings → General → Pull Requests**: enable **Allow
+  auto-merge**.
+- On `master`, require the CI status check **`verify`**. Auto-merge only waits
+  for checks that are required in the ruleset / branch protection.
+- If `verify` is not yet available in the required-check picker, run the CI
+  workflow once (for example from a pull request) so GitHub has seen the check
+  name. Configure this before the first Version Packages PR can auto-merge.
+- Keep required approvals at `0` if the release PR should merge unattended. If
+  human review is required, auto-merge waits for that approval.
+- Do not add a bypass actor for required status checks. Bypassing checks defeats
+  the release gate.
+- The "Allow GitHub Actions to create and approve pull requests" setting is no
+  longer required for the Version Packages PR once the release App token is
+  configured. Keep it only if other workflows need it.
 - Releases run on `master`; a manual `workflow_dispatch` from another branch is
   ignored by the release jobs.
 - CI uses Node.js 24. Local development requires Node.js 22.11+.
-- No repository secrets are required for publishing.
+- No npm or Marketplace secrets are stored; the release App needs the Client ID
+  variable and private key secret described below.
+
+## GitHub App for the Version Packages PR
+
+The `version` job uses a GitHub App installation token instead of the default
+`GITHUB_TOKEN` to create/update the Version Packages PR and enable auto-merge.
+GitHub requires a human approval to run workflows on PRs authored by
+`github-actions[bot]`; a GitHub App-authored PR does not have that gate.
+
+One-time setup:
+
+- Create and install a GitHub App with repository permissions:
+  - **Contents**: Read and write
+  - **Pull requests**: Read and write
+  - **Metadata**: Read-only (automatic)
+- Install it on this repository, or on all repositories under the account.
+- Add `RELEASE_APP_CLIENT_ID` as a repository **variable**.
+- Add `RELEASE_APP_PRIVATE_KEY` as a repository **secret**, containing the
+  downloaded `.pem` file.
+
+The workflow uses `actions/create-github-app-token@v3` and requests only
+`contents: write` and `pull-requests: write`. Without `owner` / `repositories`
+inputs, the installation token is scoped to the current repository and is
+revoked at the end of the job.
+
+One App can serve multiple repositories, but Actions variables and secrets on a
+personal account are per repository, so each repository needs the same Client
+ID/private key entries. An organization account can use organization-level
+Actions secrets and variables. Each repository still needs the workflow change,
+the required CI check, and the auto-merge setting.
 
 ## npm Trusted Publishing
 
