@@ -204,7 +204,7 @@
         writable: this.bound !== null,
         sessionId: this.bound === null ? null : this.bound.sessionId,
         edition: this.edition,
-        client: "0.4.0",
+        client: "0.4.1",
         stage: this.stageValue,
         note: this.noteValue,
         focused: typeof this.documentRef.hasFocus === "function" ? this.documentRef.hasFocus() : true
