@@ -85,7 +85,7 @@ VS Code 扩展
 - 页面绑定使用递增的 binding generation；旧 seat 的 cleanup 不会清掉新 seat 的绑定。每次 `present` 带单调递增的 revision，Host 忽略更旧的报告。
 - 页面每 15 秒做一次状态校准，并在 `online`、窗口 focus/blur、系统可见性变化时重新上报；局域网/待机恢复后不需要等待 SSE 重连。
 - Host 等待 ack 默认 2.5 秒；超时返回 `no-ack`，扩展将其视为**结果未知**，不自动重试到终端，避免重复。
-- 页面连接与 composer 生命周期分离；连接监督器由 `apply(ctx)` 创建，随插件卸载释放。Client 不再使用模块级可变全局状态。
+- 页面连接与 composer 生命周期分离；连接监督器由 `apply(ctx)` 通过 `ctx.effect` 创建，由 Cordis 在插件卸载/HMR 时释放。每个 `BridgePageClient` 实例使用独立的内存 `tabId`（不写共享 `sessionStorage`），同页多个实例不会互相踢掉 SSE 连接；没有 `ctx.slots` 的非 UI 上下文不会启动桥接。Client 不再使用模块级可变全局状态。
 - SSE 只在 `/v1/info` 明确返回兼容桥接后才打开，失败按 3s→60s 退避；不会对着 SPA 兜底页热重连。
 
 ## 安装
