@@ -9,7 +9,6 @@ import {
 } from '@add-to-terminal/protocol';
 import type { InputActionsLike } from './types';
 
-const TAB_KEY = 'dsh-add-to-terminal.tabId';
 const MAX_PROCESSED = 100;
 const PROBE_MIN_MS = 3_000;
 const PROBE_MAX_MS = 60_000;
@@ -58,7 +57,7 @@ export class BridgePageClient {
     constructor(options: BridgePageClientOptions = {}) {
         this.windowRef = options.window ?? window;
         this.documentRef = options.document ?? document;
-        this.tabId = this.resolveTabId();
+        this.tabId = this.createTabId();
         this.edition = this.windowRef.location.protocol === 'dsh-app:' ? 'desktop' : 'web';
         const title = String(this.documentRef.title || '').replace(/^●\s*/u, '').trim();
         this.label = title === '' ? 'DSH 页面' : title;
@@ -143,18 +142,22 @@ export class BridgePageClient {
         };
     }
 
-    private resolveTabId(): string {
+    /**
+     * One stream identity per BridgePageClient instance. Keeping this in memory
+     * (instead of sessionStorage) stops duplicate modules or injected script
+     * contexts on the same page from sharing a tabId and evicting each other's
+     * SSE connection forever. Reconnects of this instance keep the same id.
+     */
+    private createTabId(): string {
         try {
-            const existing = this.windowRef.sessionStorage?.getItem(TAB_KEY);
-            if (existing !== undefined && existing !== null && existing !== '') return existing;
-            const created = typeof this.windowRef.crypto?.randomUUID === 'function'
-                ? this.windowRef.crypto.randomUUID().replace(/-/g, '').slice(0, 8)
-                : Math.random().toString(36).slice(2, 10);
-            this.windowRef.sessionStorage?.setItem(TAB_KEY, created);
-            return created;
+            if (typeof this.windowRef.crypto?.randomUUID === 'function') {
+                const compact = this.windowRef.crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+                if (compact.length === 8) return compact;
+            }
         } catch {
-            return Math.random().toString(36).slice(2, 10);
+            // Fall through to the random suffix below.
         }
+        return Math.random().toString(36).slice(2, 10).padEnd(8, '0');
     }
 
     private post(path: string, payload: unknown): void {

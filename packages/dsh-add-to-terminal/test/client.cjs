@@ -80,6 +80,7 @@ function createHarness(options = {}) {
     }
     FakeEventSource.instances = [];
 
+    let uuidCounter = 0;
     const windowStub = {
         __ModuleLoader__: {
             load: (definition) => { loadedRef.module = definition; },
@@ -89,7 +90,12 @@ function createHarness(options = {}) {
             getItem: (key) => (storage.has(key) ? storage.get(key) : null),
             setItem: (key, value) => storage.set(key, value),
         },
-        crypto: { randomUUID: () => 'abcd1234-0000-4000-8000-000000000000' },
+        crypto: {
+            randomUUID: () => {
+                uuidCounter += 1;
+                return `abcd${String(uuidCounter).padStart(4, '0')}-0000-4000-8000-000000000000`;
+            },
+        },
         addEventListener: () => {},
         removeEventListener: () => {},
     };
@@ -144,7 +150,7 @@ function createHarness(options = {}) {
 
     let occupant = null;
     let registration = null;
-    const slots = {
+    const slots = options.noSlots === true ? undefined : {
         inject: (key, callback) => {
             check('client: inject targets conversation.input.left', key === 'conversation.input.left', key);
             return callback();
@@ -155,7 +161,65 @@ function createHarness(options = {}) {
             return () => { occupant = null; };
         },
     };
-    const dispose = clientModule.apply({ slots });
+    const effectCleanups = [];
+    const effectLabels = [];
+    let effectCalls = 0;
+    const ctx = {
+        effect: (execute, label) => {
+            effectCalls += 1;
+            effectLabels.push(label ?? '');
+            const cleanup = execute();
+            if (typeof cleanup !== 'function') return () => {};
+            let called = false;
+            const once = () => {
+                if (called) return;
+                called = true;
+                return cleanup();
+            };
+            effectCleanups.push(once);
+            return once;
+        },
+    };
+    if (slots !== undefined) ctx.slots = slots;
+    const applyResult = clientModule.apply(ctx);
+    let disposed = false;
+    const dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        try { applyResult?.(); } catch { /* already disposed */ }
+        for (const cleanup of effectCleanups.splice(0).reverse()) {
+            try { cleanup(); } catch { /* already disposed */ }
+        }
+    };
+
+    function applyInstance() {
+        const effects = [];
+        const instanceSlots = {
+            inject: (_key, callback) => callback(),
+            register: () => () => {},
+        };
+        const result = clientModule.apply({
+            slots: instanceSlots,
+            effect: (execute) => {
+                const cleanup = execute();
+                if (typeof cleanup !== 'function') return () => {};
+                let called = false;
+                const once = () => {
+                    if (called) return;
+                    called = true;
+                    return cleanup();
+                };
+                effects.push(once);
+                return once;
+            },
+        });
+        return () => {
+            try { result?.(); } catch { /* already disposed */ }
+            for (const cleanup of effects.splice(0).reverse()) {
+                try { cleanup(); } catch { /* already disposed */ }
+            }
+        };
+    }
 
     function lastFetch(suffix) {
         for (let index = fetchCalls.length - 1; index >= 0; index -= 1) {
@@ -188,9 +252,12 @@ function createHarness(options = {}) {
         get eventSources() { return FakeEventSource.instances; },
         get fetchCalls() { return fetchCalls; },
         get storage() { return storage; },
+        get effectCalls() { return effectCalls; },
+        get effectLabels() { return effectLabels; },
         lastFetch,
         countFetch,
         mountSeat,
+        applyInstance,
         dispose,
     };
 }
@@ -213,9 +280,14 @@ async function main() {
         && web.registration?.id === 'dsh-add-to-terminal'
         && web.registration?.order === 95, web.registration);
     const connectedTabId = new URL(`http://x${stream.url}`).searchParams.get('tabId');
-    check('client: stream URL carries a stable tabId', typeof connectedTabId === 'string'
+    check('client: stream URL carries a per-instance tabId', typeof connectedTabId === 'string'
         && connectedTabId.length === 8
-        && web.storage.get('dsh-add-to-terminal.tabId') === connectedTabId, stream.url);
+        && !web.storage.has('dsh-add-to-terminal.tabId'), stream.url);
+    check('client: page bridge cleanup is owned by ctx.effect', web.effectCalls === 1
+        && web.effectLabels.some((label) => label.includes('dsh-add-to-terminal')), {
+        calls: web.effectCalls,
+        labels: web.effectLabels,
+    });
 
     stream.emit('hello', {
         tabId: connectedTabId,
@@ -345,6 +417,37 @@ async function main() {
     check('client: a dsh-app page opens its stream', desktopStream !== undefined, desktop.eventSources.length);
     check('client: reports the desktop edition on dsh-app://app', desktop.lastFetch('/v1/present')?.edition === 'desktop', desktop.lastFetch('/v1/present'));
     desktop.dispose();
+    check('client: dispose closes the stream through ctx.effect', desktopStream.closed === true, desktopStream.closed);
+
+    // ------------------------------------------------ no-slots realm ------
+    const noSlots = createHarness({ noSlots: true });
+    await settle(8);
+    check('client: a context without slots does not start the bridge', noSlots.eventSources.length === 0
+        && noSlots.fetchCalls.length === 0
+        && noSlots.effectCalls === 0, {
+        streams: noSlots.eventSources.length,
+        fetches: noSlots.fetchCalls.length,
+        effects: noSlots.effectCalls,
+    });
+    noSlots.dispose();
+
+    // ---------------------------------------- duplicate page instances ---
+    const multi = createHarness({ title: 'Multi Session' });
+    const multiFirst = await openConnected(multi);
+    const disposeSecond = multi.applyInstance();
+    const secondReady = await waitUntil(() => multi.eventSources.length === 2, 2000);
+    const multiSecond = secondReady ? multi.eventSources[1] : undefined;
+    const multiFirstId = new URL(`http://x${multiFirst.url}`).searchParams.get('tabId');
+    const multiSecondId = multiSecond === undefined ? null : new URL(`http://x${multiSecond.url}`).searchParams.get('tabId');
+    check('client: duplicate instances on one page use distinct tabIds', multiSecond !== undefined
+        && typeof multiFirstId === 'string'
+        && typeof multiSecondId === 'string'
+        && multiFirstId !== multiSecondId, { first: multiFirstId, second: multiSecondId });
+    check('client: duplicate instances do not end each other\'s stream', multiSecond !== undefined
+        && multiFirst.closed === false
+        && multiSecond.closed === false, { firstClosed: multiFirst.closed, secondClosed: multiSecond?.closed });
+    disposeSecond();
+    multi.dispose();
 
     // ------------------------------------------ overlapping seat lifetimes -
     const overlap = createHarness({ title: 'Overlap Session' });

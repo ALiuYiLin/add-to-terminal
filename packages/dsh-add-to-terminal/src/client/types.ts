@@ -34,6 +34,7 @@ export interface ClientContext {
         inject(key: string, callback: () => unknown): unknown;
         register(options: Record<string, unknown>, component: unknown): () => void;
     };
+    effect?(execute: () => void | (() => void), label?: string): unknown;
 }
 
 export interface ClientModule {

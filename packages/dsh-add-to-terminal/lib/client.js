@@ -69,7 +69,6 @@
   }
 
   // src/client/connection.ts
-  var TAB_KEY = "dsh-add-to-terminal.tabId";
   var MAX_PROCESSED = 100;
   var PROBE_MIN_MS = 3e3;
   var PROBE_MAX_MS = 6e4;
@@ -99,7 +98,7 @@
       __publicField(this, "onFocusChange", () => this.present());
       this.windowRef = options.window ?? window;
       this.documentRef = options.document ?? document;
-      this.tabId = this.resolveTabId();
+      this.tabId = this.createTabId();
       this.edition = this.windowRef.location.protocol === "dsh-app:" ? "desktop" : "web";
       const title = String(this.documentRef.title || "").replace(/^●\s*/u, "").trim();
       this.label = title === "" ? "DSH \u9875\u9762" : title;
@@ -172,16 +171,21 @@
         this.present();
       };
     }
-    resolveTabId() {
+    /**
+     * One stream identity per BridgePageClient instance. Keeping this in memory
+     * (instead of sessionStorage) stops duplicate modules or injected script
+     * contexts on the same page from sharing a tabId and evicting each other's
+     * SSE connection forever. Reconnects of this instance keep the same id.
+     */
+    createTabId() {
       try {
-        const existing = this.windowRef.sessionStorage?.getItem(TAB_KEY);
-        if (existing !== void 0 && existing !== null && existing !== "") return existing;
-        const created = typeof this.windowRef.crypto?.randomUUID === "function" ? this.windowRef.crypto.randomUUID().replace(/-/g, "").slice(0, 8) : Math.random().toString(36).slice(2, 10);
-        this.windowRef.sessionStorage?.setItem(TAB_KEY, created);
-        return created;
+        if (typeof this.windowRef.crypto?.randomUUID === "function") {
+          const compact = this.windowRef.crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+          if (compact.length === 8) return compact;
+        }
       } catch {
-        return Math.random().toString(36).slice(2, 10);
       }
+      return Math.random().toString(36).slice(2, 10).padEnd(8, "0");
     }
     post(path, payload) {
       try {
@@ -204,7 +208,7 @@
         writable: this.bound !== null,
         sessionId: this.bound === null ? null : this.bound.sessionId,
         edition: this.edition,
-        client: "0.4.1",
+        client: "0.4.2",
         stage: this.stageValue,
         note: this.noteValue,
         focused: typeof this.documentRef.hasFocus === "function" ? this.documentRef.hasFocus() : true
@@ -452,19 +456,24 @@ ${text}` : text;
   var SLOT_ORDER = 95;
   function createClientModule(React) {
     function apply(ctx) {
+      const slots = ctx.slots;
+      if (slots === void 0) {
+        return () => {
+        };
+      }
       let client;
       let disposeSeat;
-      try {
-        client = new BridgePageClient();
-        client.start();
-        if (ctx.slots === void 0) {
-          client.setStage("no-slots-service");
-          client.note("apply", new Error("ctx.slots is unavailable"));
-        } else {
-          const slots = ctx.slots;
-          const seat = createBridgeSeat(React, client);
+      const start = () => {
+        let page;
+        try {
+          page = new BridgePageClient();
+          client = page;
+          page.start();
+          const active = page;
+          const seat = createBridgeSeat(React, active);
           const injected = slots.inject(SLOT_KEY, () => {
-            const active = client;
+            if (client !== active) return () => {
+            };
             active.setStage("slot-registered");
             return slots.register(
               { name: SLOT_KEY, id: SLOT_ID, order: SLOT_ORDER },
@@ -472,21 +481,35 @@ ${text}` : text;
             );
           });
           disposeSeat = typeof injected === "function" ? injected : void 0;
+          if (active.currentStage === "loaded") active.setStage("applied");
+        } catch (error) {
+          page?.note("apply", error);
+          try {
+            page?.dispose();
+          } catch {
+          }
+          if (client === page) client = void 0;
+          page = void 0;
         }
-        if (client.currentStage === "loaded") client.setStage("applied");
-      } catch (error) {
-        client?.note("apply", error);
-      }
-      return () => {
-        try {
-          disposeSeat?.();
-        } catch {
-        }
-        try {
-          client?.dispose();
-        } catch {
-        }
+        return () => {
+          try {
+            disposeSeat?.();
+          } catch {
+          }
+          disposeSeat = void 0;
+          try {
+            page?.dispose();
+          } catch {
+          }
+          if (client === page) client = void 0;
+        };
       };
+      if (typeof ctx.effect === "function") {
+        ctx.effect(start, "dsh-add-to-terminal: page bridge");
+        return () => {
+        };
+      }
+      return start();
     }
     return {
       name: SLOT_ID,

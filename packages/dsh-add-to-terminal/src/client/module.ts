@@ -8,20 +8,27 @@ const SLOT_ORDER = 95;
 
 export function createClientModule(React: ReactLike): ClientModule {
     function apply(ctx: ClientContext): () => void {
+        const slots = ctx.slots;
+        if (slots === undefined) {
+            // A non-UI realm (or a script-isolated duplicate) has nowhere to
+            // bind a composer. Starting a second SSE client there would only
+            // report writable=false and compete for the bridge target.
+            return () => {};
+        }
+
         let client: BridgePageClient | undefined;
         let disposeSeat: (() => void) | undefined;
 
-        try {
-            client = new BridgePageClient();
-            client.start();
-            if (ctx.slots === undefined) {
-                client.setStage('no-slots-service');
-                client.note('apply', new Error('ctx.slots is unavailable'));
-            } else {
-                const slots = ctx.slots;
-                const seat = createBridgeSeat(React, client);
+        const start = (): (() => void) => {
+            let page: BridgePageClient | undefined;
+            try {
+                page = new BridgePageClient();
+                client = page;
+                page.start();
+                const active = page;
+                const seat = createBridgeSeat(React, active);
                 const injected = slots.inject(SLOT_KEY, () => {
-                    const active = client as BridgePageClient;
+                    if (client !== active) return () => {};
                     active.setStage('slot-registered');
                     return slots.register(
                         { name: SLOT_KEY, id: SLOT_ID, order: SLOT_ORDER },
@@ -29,16 +36,29 @@ export function createClientModule(React: ReactLike): ClientModule {
                     );
                 });
                 disposeSeat = typeof injected === 'function' ? injected as () => void : undefined;
+                if (active.currentStage === 'loaded') active.setStage('applied');
+            } catch (error) {
+                page?.note('apply', error);
+                try { page?.dispose(); } catch { /* already disposed */ }
+                if (client === page) client = undefined;
+                page = undefined;
             }
-            if (client.currentStage === 'loaded') client.setStage('applied');
-        } catch (error) {
-            client?.note('apply', error);
-        }
 
-        return () => {
-            try { disposeSeat?.(); } catch { /* already disposed */ }
-            try { client?.dispose(); } catch { /* already disposed */ }
+            return () => {
+                try { disposeSeat?.(); } catch { /* already disposed */ }
+                disposeSeat = undefined;
+                try { page?.dispose(); } catch { /* already disposed */ }
+                if (client === page) client = undefined;
+            };
         };
+
+        // Cordis owns effect cleanup across HMR and plugin replacement. Fall
+        // back to the apply-return disposer for older client runtimes.
+        if (typeof ctx.effect === 'function') {
+            ctx.effect(start, 'dsh-add-to-terminal: page bridge');
+            return () => {};
+        }
+        return start();
     }
 
     return {

@@ -564,7 +564,7 @@ function createIdentity(input) {
     edition: input.edition,
     ...input.profile === void 0 ? {} : { profile: input.profile },
     ...input.label === void 0 || input.label === "" ? {} : { label: input.label },
-    pluginVersion: "0.4.1",
+    pluginVersion: "0.4.2",
     route: BRIDGE_ROUTE,
     time: Date.now()
   };
