@@ -40,7 +40,7 @@ The protocol is documented in [`packages/protocol/README.md`](packages/protocol/
 | Component | Published to | Compatibility |
 |---|---|---|
 | VS Code extension | VS Code Marketplace / VSIX | Protocol v1 |
-| DSH plugin | npm (`dsh-add-to-terminal`) | DSH `^0.3.0-rc.2`, protocol v1 |
+| DSH plugin | npm (`dsh-add-to-terminal`) | DSH `^0.4.0-rc.2`, protocol v1 |
 | Wire protocol | bundled in both products | Major 1 |
 
 The extension and plugin must come from compatible protocol generations (currently v1). A pre-protocol extension from the 0.6 line or plugin from the 0.3 line will not discover or talk to the current counterpart. Update both and restart DSH (or reload the DSH page) after installing.

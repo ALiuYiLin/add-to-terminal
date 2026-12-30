@@ -4,7 +4,7 @@ DSH 侧桥接插件：把 VS Code 的 Add to Terminal 扩展发来的代码引�
 
 DSH Desktop 与 DSH Web 共用同一个 bundle：Host 半边挂在 DSH WebServer 上，Client 半边在页面里通过 `conversation.input.left` 槽位绑定输入框。
 
-> 要求 DSH `^0.3.0-rc.2`。扩展需使用协议 v1（0.7.0+）；全局 DSH 投递开关需要扩展 0.8.0+。当前版本以 `package.json` 和发布记录为准。
+> 要求 DSH `^0.4.0-rc.2`。扩展需使用协议 v1（0.7.0+）；全局 DSH 投递开关需要扩展 0.8.0+。当前版本以 `package.json` 和发布记录为准。
 
 ## 工作方式
 
@@ -100,7 +100,7 @@ VS Code 扩展
 | DSH Desktop | `desktop` | 桌面版 **设置 → 插件** 启用 `dsh-add-to-terminal`；或 `dsh plugin --profile desktop add dsh-add-to-terminal` |
 | 浏览器 DSH Web | `web` | DSH Web **设置 → 插件**；或 `dsh plugin --profile web add dsh-add-to-terminal` |
 
-安装/升级后重启 DSH 或刷新页面。Host 的 `engines.dsh` 是 `^0.3.0-rc.2`；不满足时 DSH 会拒绝加载并返回兼容性原因。
+安装/升级后重启 DSH 或刷新页面。Host 的 `engines.dsh` 是 `^0.4.0-rc.2`；不满足时 DSH 会拒绝加载并返回兼容性原因。
 
 ## 开发
 

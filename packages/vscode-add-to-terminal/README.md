@@ -40,7 +40,7 @@
 前置条件：
 
 - VS Code 扩展：本包最新版（当前包包含全局 DSH 投递开关）
-- DSH 插件：`dsh-add-to-terminal` 最新版（协议 v1），DSH 版本需满足 `^0.3.0-rc.2`
+- DSH 插件：`dsh-add-to-terminal` 最新版（协议 v1），DSH 版本需满足 `^0.4.0-rc.2`
 - 协议版本需匹配；旧版插件 0.3.x / 扩展 0.6.x 与当前协议不互通，需要一起升级
 
 `addToTerminal.dshUrl` / `addToTerminal.dshToken` 可以固定一个 DSH 宿主地址和桥接能力令牌；留空则自动发现。
